@@ -2,7 +2,30 @@
 
 Each term below names one idea, and the spec (the feature files in `docs/spec/`), the screen and the code all use it. Terms are grouped by the part of the screen they belong to. Under each term, "Code" gives its name in the source, and "Avoid" lists words that blur it.
 
+## Repositories
+
+### outer repository
+
+The git repository that holds the folder where lazydiff starts. Paths on screen start from its root.
+
+- Code: `Repos` (the first one), `root`
+- Avoid: main repo, parent repo
+
+### nested repository
+
+A git repository inside the outer repository whose folder git reports as ignored or untracked, such as `wiki/`. lazydiff finds them once, when it starts.
+
+- Code: `Repos`, `nested_dirs`
+- Avoid: submodule, sub-repo, child repo
+
 ## File list
+
+### section header
+
+The row with a nested repository's folder, such as `wiki/`, above that repository's changed files. It cannot be selected.
+
+- Code: `Row::Header`
+- Avoid: group, divider
 
 ### file list
 

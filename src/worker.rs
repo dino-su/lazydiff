@@ -1,4 +1,4 @@
-use crate::git::{Change, Repo, Staging, Status};
+use crate::git::{Change, Repos, Staging, Status};
 use anyhow::Result;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::PathBuf;
@@ -9,7 +9,7 @@ const QUIET_TIME_BEFORE_REFRESH: Duration = Duration::from_millis(100);
 const LONGEST_WAIT_FOR_REFRESH: Duration = Duration::from_millis(500);
 
 pub enum Update {
-    Status(Result<Status>),
+    Status(Result<Vec<Status>>),
     Diff { path: String, text: String },
     Message(String),
 }
@@ -34,7 +34,7 @@ pub struct GitWorker {
 }
 
 impl GitWorker {
-    pub fn start(repo: Repo) -> Result<GitWorker> {
+    pub fn start(repos: Repos) -> Result<GitWorker> {
         let (requests, requests_rx) = mpsc::channel();
         let (updates_tx, updates) = mpsc::channel();
         let files_changed = requests.clone();
@@ -43,8 +43,8 @@ impl GitWorker {
                 let _ = files_changed.send(Request::FilesChanged(event.paths));
             }
         })?;
-        watcher.watch(repo.root(), RecursiveMode::Recursive)?;
-        std::thread::spawn(move || serve(repo, requests_rx, updates_tx));
+        watcher.watch(repos.root(), RecursiveMode::Recursive)?;
+        std::thread::spawn(move || serve(repos, requests_rx, updates_tx));
         let worker = GitWorker { requests, updates, _watcher: watcher };
         worker.refresh();
         Ok(worker)
@@ -108,7 +108,7 @@ impl Burst {
     }
 }
 
-fn serve(repo: Repo, requests: Receiver<Request>, updates: Sender<Update>) {
+fn serve(repos: Repos, requests: Receiver<Request>, updates: Sender<Update>) {
     let mut burst = Burst::default();
     loop {
         let first = match burst.refresh_due() {
@@ -131,29 +131,29 @@ fn serve(repo: Repo, requests: Receiver<Request>, updates: Sender<Update>) {
         for edit in &work.edits {
             let (done, path) = match edit {
                 Edit::ToggleStage(change) => (
-                    repo.toggle_stage(change).map(|staging| match staging {
+                    repos.toggle_stage(change).map(|staging| match staging {
                         Staging::Staged => "staged",
                         Staging::Unstaged => "unstaged",
                     }),
                     &change.path,
                 ),
-                Edit::Discard(path) => (repo.discard(path).map(|()| "discarded"), path),
+                Edit::Discard(path) => (repos.discard(path).map(|()| "discarded"), path),
             };
             sent.push(Update::Message(match done {
                 Ok(verb) => format!("{verb} {path}"),
                 Err(err) => format!("{err:#}"),
             }));
         }
-        if !work.changed_paths.is_empty() && repo.affects_status(&work.changed_paths) {
+        if !work.changed_paths.is_empty() && repos.affects_status(&work.changed_paths) {
             burst.note(Instant::now());
         }
         let refresh_due = burst.refresh_due().is_some_and(|due| due <= Instant::now());
         if work.refresh || !work.edits.is_empty() || refresh_due {
             burst = Burst::default();
-            sent.push(Update::Status(repo.status()));
+            sent.push(Update::Status(repos.status()));
         }
         if let Some(change) = work.latest_diff {
-            let text = repo.diff(&change).unwrap_or_else(|err| format!("{err:#}"));
+            let text = repos.diff(&change).unwrap_or_else(|err| format!("{err:#}"));
             sent.push(Update::Diff { path: change.path, text });
         }
         for update in sent {

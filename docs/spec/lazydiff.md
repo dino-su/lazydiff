@@ -78,6 +78,42 @@ Feature: Review changes against HEAD
       And the status line MUST say "opened <repository root> in Zed"
       And lazydiff MUST still respond to keys
 
+  Rule: lazydiff also shows the nested repositories it finds when it starts
+
+    A nested repository counts when git reports its folder itself as ignored or untracked.
+    One inside an ignored folder, such as a package under "node_modules/", does not.
+
+    Scenario Outline: Which nested repositories count
+      Given the folder "<folder>" holds its own git repository with the changed file "a.md"
+      And <ignore rule>
+      When I start `lazydiff`
+      Then the file list <shown> a "<folder>" section
+
+      Examples:
+        | folder            | ignore rule                           | shown         |
+        | wiki/             | ".gitignore" ignores "wiki/"          | MUST show     |
+        | .wiki/            | ".gitignore" ignores ".wiki/"         | MUST show     |
+        | notes/            | nothing ignores "notes/"              | MUST show     |
+        | build/src/        | ".gitignore" ignores "build/"         | MUST NOT show |
+        | node_modules/pkg/ | ".gitignore" ignores "node_modules/"  | MUST NOT show |
+
+    Scenario: A nested repository that nothing ignores is not also listed as an untracked folder
+      Given the folder "notes/" holds its own git repository and nothing ignores it
+      When I start `lazydiff`
+      Then the file list MUST NOT show "?? notes/"
+
+    Scenario: A change in a nested repository appears without a key press
+      Given ".gitignore" ignores "wiki/", which holds its own git repository
+      When another program appends "live-edit" to "wiki/Home.md"
+      Then the file list MUST show "·M Home.md" in the "wiki/" section within 1 second
+
+    Scenario: A nested repository created while lazydiff runs shows after a restart
+      Given lazydiff is running
+      When another program runs `git init notes` and creates "notes/a.md"
+      Then the file list MUST NOT show a "notes/" section
+      When I quit and start `lazydiff` again
+      Then the file list MUST show a "notes/" section
+
   Rule: lazydiff leaves the terminal as it found it
 
     Scenario Outline: Quitting

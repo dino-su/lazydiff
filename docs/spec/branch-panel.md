@@ -23,3 +23,16 @@ Feature: The branch panel
         | I am on the new branch "feature" with no upstream              | feature (no upstream)      | 541c9bc local unpushed commit |
         | HEAD is detached                                               | HEAD (no branch) (no upstream) | b35257c first commit      |
         | the repository has no commits yet on "main"                    | main (no upstream)         | no commits yet                |
+
+  Rule: The branch panel shows two lines for every repository, the outer repository first
+
+    Scenario: A nested repository's branch is shown even when it has no changes
+      Given ".gitignore" ignores "wiki/", which holds its own git repository
+      And "wiki/" is on branch "master" with no upstream, and its last commit is "8f3e2a1 add home"
+      And nothing in "wiki/" differs from its HEAD
+      Then the branch panel MUST show these lines in this order:
+        | line                       |
+        | main (no upstream)         |
+        | b35257c init commit        |
+        | wiki/ master (no upstream) |
+        | 8f3e2a1 add home           |

@@ -2,7 +2,7 @@ mod git;
 mod worker;
 
 use anyhow::Result;
-use git::{Branch, Change, Repo, Status};
+use git::{Branch, Change, Repos, Status};
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
     MouseButton, MouseEvent, MouseEventKind,
@@ -31,9 +31,9 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    let repo = Repo::open(&std::env::current_dir()?)?;
-    let root = repo.root().to_path_buf();
-    let mut app = App::new(root, GitWorker::start(repo)?);
+    let repos = Repos::open(&std::env::current_dir()?)?;
+    let root = repos.root().to_path_buf();
+    let mut app = App::new(root, GitWorker::start(repos)?);
     let mut terminal = enter_tui();
     let result = app.run(&mut terminal);
     leave_tui();
@@ -52,12 +52,21 @@ fn leave_tui() {
     ratatui::restore();
 }
 
+// A row of the file list: a nested repository's section header, or a changed file by its index.
+enum Row {
+    Header(String),
+    File(usize),
+}
+
 struct App {
     root: PathBuf,
     git: GitWorker,
     loaded: bool,
-    branch: Branch,
+    // Each repository's folder and branch, the outer repository first with an empty folder.
+    branches: Vec<(String, Branch)>,
     changes: Vec<Change>,
+    rows: Vec<Row>,
+    // Selects and scrolls rows, so a selected index always names a file row.
     list: ListState,
     diff: String,
     diff_path: Option<String>,
@@ -77,8 +86,9 @@ impl App {
             root,
             git,
             loaded: false,
-            branch: Branch::default(),
+            branches: Vec::new(),
             changes: Vec::new(),
+            rows: Vec::new(),
             list: ListState::default(),
             diff: String::new(),
             diff_path: None,
@@ -205,33 +215,56 @@ impl App {
     }
 
     fn selected(&self) -> Option<&Change> {
-        self.list.selected().and_then(|i| self.changes.get(i))
+        self.selected_index().and_then(|i| self.changes.get(i))
     }
 
-    fn apply_status(&mut self, status: Status) {
+    fn selected_index(&self) -> Option<usize> {
+        match self.rows.get(self.list.selected()?) {
+            Some(Row::File(index)) => Some(*index),
+            _ => None,
+        }
+    }
+
+    fn apply_status(&mut self, statuses: Vec<Status>) {
         let previous = self.selected().map(|c| c.path.clone());
+        let previous_index = self.selected_index().unwrap_or(0);
         self.loaded = true;
-        self.branch = status.branch;
-        self.changes = status.changes;
+        self.branches.clear();
+        self.changes.clear();
+        self.rows.clear();
+        for status in statuses {
+            if !status.dir.is_empty() && !status.changes.is_empty() {
+                self.rows.push(Row::Header(status.dir.clone()));
+            }
+            for change in status.changes {
+                self.rows.push(Row::File(self.changes.len()));
+                self.changes.push(change);
+            }
+            self.branches.push((status.dir, status.branch));
+        }
         let same_file = previous.and_then(|p| self.changes.iter().position(|c| c.path == p));
-        let nearest = || self.list.selected().unwrap_or(0).min(self.changes.len() - 1);
+        let nearest = || previous_index.min(self.changes.len() - 1);
         let index = (!self.changes.is_empty()).then(|| same_file.unwrap_or_else(nearest));
-        self.list.select(index);
+        self.list.select(index.map(|i| self.row_of(i)));
         self.show_selected_diff();
+    }
+
+    fn row_of(&self, index: usize) -> usize {
+        self.rows.iter().position(|r| matches!(r, Row::File(i) if *i == index)).expect("every file has a row")
     }
 
     fn select_by(&mut self, delta: i32) {
         if self.changes.is_empty() {
             return;
         }
-        let current = self.list.selected().unwrap_or(0) as i32;
+        let current = self.selected_index().unwrap_or(0) as i32;
         let next = (current + delta).clamp(0, self.changes.len() as i32 - 1) as usize;
-        self.select(next);
+        self.select(self.row_of(next));
     }
 
-    fn select(&mut self, index: usize) {
-        if Some(index) != self.list.selected() {
-            self.list.select(Some(index));
+    fn select(&mut self, row: usize) {
+        if Some(row) != self.list.selected() {
+            self.list.select(Some(row));
             self.show_selected_diff();
         }
     }
@@ -242,7 +275,7 @@ impl App {
             return;
         }
         let index = self.list.offset() + (row - area.y) as usize;
-        if index < self.changes.len() {
+        if matches!(self.rows.get(index), Some(Row::File(_))) {
             self.select(index);
         }
     }
@@ -322,7 +355,9 @@ impl App {
         let [main, status] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
         let [left, diff] =
             Layout::horizontal([Constraint::Percentage(30), Constraint::Fill(1)]).areas(main);
-        let [files, branch] = Layout::vertical([Constraint::Fill(1), Constraint::Length(4)]).areas(left);
+        let branch_lines = 2 * self.branches.len().max(1) as u16;
+        let [files, branch] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(branch_lines + 2)]).areas(left);
         self.draw_files(frame, files);
         self.draw_branch(frame, branch);
         self.draw_diff(frame, diff);
@@ -378,18 +413,22 @@ impl App {
     }
 
     fn draw_files(&mut self, frame: &mut Frame, area: Rect) {
+        // Under a header, a path drops the folder that the header already shows.
+        let mut dir = "";
         let items: Vec<ListItem> = self
-            .changes
+            .rows
             .iter()
-            .map(|c| {
-                let [staged, unstaged] = status_spans(&c.status);
-                Line::from(vec![
-                    staged,
-                    unstaged,
-                    Span::raw(" "),
-                    Span::raw(c.path.clone()),
-                ])
-                .into()
+            .map(|row| match row {
+                Row::Header(header) => {
+                    dir = header;
+                    Line::from(Span::raw(header.clone()).bold()).into()
+                }
+                Row::File(index) => {
+                    let c = &self.changes[*index];
+                    let [staged, unstaged] = status_spans(&c.status);
+                    let path = c.path.strip_prefix(dir).unwrap_or(&c.path);
+                    Line::from(vec![staged, unstaged, Span::raw(" "), Span::raw(path.to_string())]).into()
+                }
             })
             .collect();
         let title = if self.loaded { format!(" Changes ({}) ", self.changes.len()) } else { " Changes ".to_string() };
@@ -402,23 +441,8 @@ impl App {
     }
 
     fn draw_branch(&self, frame: &mut Frame, area: Rect) {
-        let b = &self.branch;
-        let mut name = vec![Span::styled(b.name.clone(), Style::new().fg(Color::Green).bold())];
-        match &b.upstream {
-            Some(upstream) => {
-                name.push(Span::raw(format!(" → {upstream}")).dark_gray());
-                if b.ahead > 0 {
-                    name.push(Span::raw(format!(" ↑{}", b.ahead)).yellow());
-                }
-                if b.behind > 0 {
-                    name.push(Span::raw(format!(" ↓{}", b.behind)).yellow());
-                }
-            }
-            None => name.push(Span::raw(" (no upstream)").dark_gray()),
-        }
-        let head = Line::raw(b.last_commit.clone().unwrap_or_else(|| "no commits yet".to_string()));
-        let panel = Paragraph::new(vec![Line::from(name), head]).block(Block::bordered().title(" Branch "));
-        frame.render_widget(panel, area);
+        let lines: Vec<Line> = self.branches.iter().flat_map(|(dir, b)| branch_lines(dir, b)).collect();
+        frame.render_widget(Paragraph::new(lines).block(Block::bordered().title(" Branch ")), area);
     }
 
     fn draw_diff(&mut self, frame: &mut Frame, area: Rect) {
@@ -427,6 +451,29 @@ impl App {
         let lines: Vec<Line> = self.diff.lines().map(diff_line).collect();
         frame.render_widget(Paragraph::new(lines).block(block).scroll((self.diff_scroll, 0)), area);
     }
+}
+
+// A nested repository's first line starts with its folder, so its branch is not taken for the outer one.
+fn branch_lines(dir: &str, b: &Branch) -> [Line<'static>; 2] {
+    let mut name = Vec::new();
+    if !dir.is_empty() {
+        name.push(Span::raw(format!("{dir} ")).bold());
+    }
+    name.push(Span::styled(b.name.clone(), Style::new().fg(Color::Green).bold()));
+    match &b.upstream {
+        Some(upstream) => {
+            name.push(Span::raw(format!(" → {upstream}")).dark_gray());
+            if b.ahead > 0 {
+                name.push(Span::raw(format!(" ↑{}", b.ahead)).yellow());
+            }
+            if b.behind > 0 {
+                name.push(Span::raw(format!(" ↓{}", b.behind)).yellow());
+            }
+        }
+        None => name.push(Span::raw(" (no upstream)").dark_gray()),
+    }
+    let head = Line::raw(b.last_commit.clone().unwrap_or_else(|| "no commits yet".to_string()));
+    [Line::from(name), head]
 }
 
 fn copy_to_clipboard(text: &str) -> Result<()> {

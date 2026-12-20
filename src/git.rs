@@ -32,6 +32,8 @@ pub struct Branch {
 }
 
 pub struct Status {
+    // The repository's folder from the outer root, such as "wiki/"; empty for the outer repository.
+    pub dir: String,
     pub branch: Branch,
     pub changes: Vec<Change>,
 }
@@ -41,12 +43,72 @@ pub enum Staging {
     Unstaged,
 }
 
-pub struct Repo {
+// The outer repository first, then each nested repository found when lazydiff started.
+// Every path in and out is relative to the outer root, so callers never pick a repository.
+pub struct Repos {
+    repos: Vec<Repo>,
+}
+
+impl Repos {
+    pub fn open(dir: &Path) -> Result<Repos> {
+        let outer = Repo::open(dir)?;
+        let nested: Vec<Repo> =
+            outer.nested_dirs()?.into_iter().map(|dir| Repo { root: outer.root.join(&dir), dir }).collect();
+        Ok(Repos { repos: std::iter::once(outer).chain(nested).collect() })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.repos[0].root
+    }
+
+    pub fn status(&self) -> Result<Vec<Status>> {
+        let mut statuses = self.repos.iter().map(Repo::status).collect::<Result<Vec<_>>>()?;
+        // An untracked nested repository would also show as one "??" row of the outer repository.
+        statuses[0].changes.retain(|c| !self.repos.iter().any(|r| r.dir == c.path));
+        Ok(statuses)
+    }
+
+    pub fn diff(&self, change: &Change) -> Result<String> {
+        self.owner(&change.path).diff(change)
+    }
+
+    pub fn toggle_stage(&self, change: &Change) -> Result<Staging> {
+        self.owner(&change.path).toggle_stage(change)
+    }
+
+    pub fn discard(&self, path: &str) -> Result<()> {
+        self.owner(path).discard(path)
+    }
+
+    pub fn affects_status(&self, paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return true;
+        }
+        let mut left: Vec<PathBuf> = paths.to_vec();
+        // Nested repositories first, so each path goes to the deepest repository that holds it.
+        for repo in self.repos.iter().rev() {
+            let (mine, rest) = left.into_iter().partition::<Vec<_>, _>(|p| p.starts_with(&repo.root));
+            if !mine.is_empty() && repo.affects_status(&mine) {
+                return true;
+            }
+            left = rest;
+        }
+        false
+    }
+
+    fn owner(&self, path: &str) -> &Repo {
+        self.repos.iter().rev().find(|r| path.starts_with(&r.dir)).expect("the outer repository holds every path")
+    }
+}
+
+struct Repo {
     root: PathBuf,
+    // The folder from the outer root, such as "wiki/"; empty for the outer repository.
+    dir: String,
 }
 
 impl Repo {
-    pub fn open(dir: &Path) -> Result<Repo> {
+    fn open(dir: &Path) -> Result<Repo> {
         let out = Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -57,14 +119,25 @@ impl Repo {
             bail!("{} is not inside a git repository", dir.display());
         }
         let root = String::from_utf8(out.stdout)?.trim_end().into();
-        Ok(Repo { root })
+        Ok(Repo { root, dir: String::new() })
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
+    // Only folders that git reports whole count, so a repository inside an ignored folder
+    // such as node_modules/ stays out, and git need not list the files inside them.
+    fn nested_dirs(&self) -> Result<Vec<String>> {
+        let out = self.git(&["status", "--porcelain=v1", "-z", "--ignored", "--untracked-files=normal"])?;
+        let mut dirs: Vec<String> = out
+            .split('\0')
+            .filter_map(|entry| entry.strip_prefix("!! ").or_else(|| entry.strip_prefix("?? ")))
+            .filter(|path| path.ends_with('/') && self.root.join(path).join(".git").exists())
+            .map(str::to_string)
+            .collect();
+        // Git lists untracked folders before ignored ones; sorting keeps the sections in path order.
+        dirs.sort();
+        Ok(dirs)
     }
 
-    pub fn status(&self) -> Result<Status> {
+    fn status(&self) -> Result<Status> {
         let out = self.git(&["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all"])?;
         let mut fields = out.split('\0').filter(|f| !f.is_empty());
         let mut branch = Branch::default();
@@ -78,16 +151,18 @@ impl Repo {
                 continue;
             }
             let status = entry[..2].to_string();
-            let path = entry[3..].to_string();
-            let renamed_from = status.contains(['R', 'C']).then(|| fields.next().map(str::to_string)).flatten();
+            let path = format!("{}{}", self.dir, &entry[3..]);
+            let renamed_from =
+                status.contains(['R', 'C']).then(|| fields.next().map(|p| format!("{}{p}", self.dir))).flatten();
             changes.push(Change { status, path, renamed_from });
         }
         changes.sort_by(|a, b| a.path.cmp(&b.path));
         branch.last_commit = self.git(&["log", "-1", "--format=%h %s"]).ok().map(|s| s.trim_end().to_string());
-        Ok(Status { branch, changes })
+        Ok(Status { dir: self.dir.clone(), branch, changes })
     }
 
-    pub fn diff(&self, change: &Change) -> Result<String> {
+    fn diff(&self, change: &Change) -> Result<String> {
+        let change = &self.local(change);
         if change.is_untracked() {
             return self.git_any_exit(&["diff", "--no-index", "--", "/dev/null", &change.path]);
         }
@@ -97,7 +172,8 @@ impl Repo {
         self.git(&args)
     }
 
-    pub fn toggle_stage(&self, change: &Change) -> Result<Staging> {
+    fn toggle_stage(&self, change: &Change) -> Result<Staging> {
+        let change = &self.local(change);
         if change.has_unstaged() {
             // Only the new path: git refuses an add that names a staged rename's old path.
             self.git(&["add", "--all", "--", &change.path])?;
@@ -115,8 +191,8 @@ impl Repo {
 
     // Makes the file match HEAD in the index and the work tree; a file HEAD lacks is deleted.
     // Reads the file's status afresh, because it may have changed since the user asked.
-    pub fn discard(&self, path: &str) -> Result<()> {
-        let Some(change) = self.status()?.changes.into_iter().find(|c| c.path == path) else {
+    fn discard(&self, path: &str) -> Result<()> {
+        let Some(change) = self.status()?.changes.iter().find(|c| c.path == path).map(|c| self.local(c)) else {
             return Ok(());
         };
         if change.is_untracked() {
@@ -133,8 +209,18 @@ impl Repo {
         Ok(())
     }
 
+    // Git runs inside this repository, so it needs the paths without the outer folder.
+    fn local(&self, change: &Change) -> Change {
+        let strip = |p: &str| p.strip_prefix(self.dir.as_str()).unwrap_or(p).to_string();
+        Change {
+            status: change.status.clone(),
+            path: strip(&change.path),
+            renamed_from: change.renamed_from.as_deref().map(strip),
+        }
+    }
+
     // Writes inside .git count, because commits, checkouts and fetches happen there.
-    pub fn affects_status(&self, paths: &[PathBuf]) -> bool {
+    fn affects_status(&self, paths: &[PathBuf]) -> bool {
         let git_dir = self.root.join(".git");
         if paths.is_empty() || paths.iter().any(|p| p.starts_with(&git_dir)) {
             return true;
