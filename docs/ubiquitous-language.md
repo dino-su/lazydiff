@@ -1,6 +1,6 @@
 # lazydiff ubiquitous language
 
-Each term below names one idea, and the spec (`docs/spec/lazydiff.md`), the screen and the code all use it. Terms are grouped by the part of the screen they belong to. Under each term, "Code" gives its name in the source, and "Avoid" lists words that blur it.
+Each term below names one idea, and the spec (the feature files in `docs/spec/`), the screen and the code all use it. Terms are grouped by the part of the screen they belong to. Under each term, "Code" gives its name in the source, and "Avoid" lists words that blur it.
 
 ## File list
 
