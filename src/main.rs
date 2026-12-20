@@ -1,0 +1,431 @@
+mod git;
+mod worker;
+
+use anyhow::Result;
+use git::{Branch, Change, Repo, Status};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::{DefaultTerminal, Frame};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use worker::{GitWorker, Update};
+
+const INPUT_POLL: Duration = Duration::from_millis(50);
+const LINES_PER_WHEEL_NOTCH: i32 = 3;
+const TAB_AS_SPACES: &str = "    ";
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("lazydiff: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let repo = Repo::open(&std::env::current_dir()?)?;
+    let root = repo.root().to_path_buf();
+    let mut app = App::new(root, GitWorker::start(repo)?);
+    let mut terminal = enter_tui();
+    let result = app.run(&mut terminal);
+    leave_tui();
+    result
+}
+
+// Without mouse capture, terminals turn the wheel into arrow keys, which move the file list.
+fn enter_tui() -> DefaultTerminal {
+    let terminal = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    terminal
+}
+
+fn leave_tui() {
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    ratatui::restore();
+}
+
+struct App {
+    root: PathBuf,
+    git: GitWorker,
+    loaded: bool,
+    branch: Branch,
+    changes: Vec<Change>,
+    list: ListState,
+    diff: String,
+    diff_path: Option<String>,
+    diff_scroll: u16,
+    diff_height: u16,
+    file_rows: Rect,
+    copy_menu: Option<ListState>,
+    message: String,
+    quit: bool,
+}
+
+impl App {
+    fn new(root: PathBuf, git: GitWorker) -> App {
+        App {
+            root,
+            git,
+            loaded: false,
+            branch: Branch::default(),
+            changes: Vec::new(),
+            list: ListState::default(),
+            diff: String::new(),
+            diff_path: None,
+            diff_scroll: 0,
+            diff_height: 0,
+            file_rows: Rect::default(),
+            copy_menu: None,
+            message: String::new(),
+            quit: false,
+        }
+    }
+
+    // A single thread reads input, so nvim gets the terminal to itself while it runs.
+    fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        while !self.quit {
+            terminal.draw(|f| self.draw(f))?;
+            if event::poll(INPUT_POLL)? {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key, terminal)?,
+                    Event::Mouse(mouse) => self.on_mouse(mouse),
+                    _ => {}
+                }
+            }
+            for update in self.git.updates() {
+                self.apply(update);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, update: Update) {
+        match update {
+            Update::Status(Ok(status)) => self.apply_status(status),
+            Update::Status(Err(err)) => self.message = format!("{err:#}"),
+            Update::Diff { path, text } => self.apply_diff(path, text),
+            Update::Message(message) => self.message = message,
+        }
+    }
+
+    fn on_key(&mut self, key: KeyEvent, terminal: &mut DefaultTerminal) -> Result<()> {
+        if self.copy_menu.is_some() {
+            self.on_copy_menu_key(key);
+            return Ok(());
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let half = (self.diff_height / 2).max(1);
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Char('c') if ctrl => self.quit = true,
+            KeyCode::Char('d') if ctrl => self.scroll_diff(half as i32),
+            KeyCode::Char('u') if ctrl => self.scroll_diff(-(half as i32)),
+            KeyCode::Char('j') | KeyCode::Down => self.select_by(1),
+            KeyCode::Char('k') | KeyCode::Up => self.select_by(-1),
+            KeyCode::Char('J') => self.scroll_diff(1),
+            KeyCode::Char('K') => self.scroll_diff(-1),
+            KeyCode::Char(' ') => self.toggle_stage(),
+            KeyCode::Char('e') => self.edit_in_nvim(terminal)?,
+            KeyCode::Char('o') => self.open_in_zed(),
+            KeyCode::Char('y') if self.selected().is_some() => {
+                self.copy_menu = Some(ListState::default().with_selected(Some(0)))
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn on_copy_menu_key(&mut self, key: KeyEvent) {
+        let Some(menu) = self.copy_menu.as_mut() else {
+            return;
+        };
+        let chosen = match key.code {
+            KeyCode::Char(c @ '1'..='3') => Some(c as usize - '1' as usize),
+            KeyCode::Enter => menu.selected(),
+            KeyCode::Char('j') | KeyCode::Down => {
+                menu.select(Some((menu.selected().unwrap_or(0) + 1).min(2)));
+                return;
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                menu.select(Some(menu.selected().unwrap_or(0).saturating_sub(1)));
+                return;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => None,
+            _ => return,
+        };
+        self.copy_menu = None;
+        if let Some((_, text)) = chosen.and_then(|i| self.copy_choices().into_iter().nth(i)) {
+            self.message = match copy_to_clipboard(&text) {
+                Ok(()) => format!("copied {text}"),
+                Err(err) => format!("cannot copy: {err:#}"),
+            };
+        }
+    }
+
+    fn copy_choices(&self) -> Vec<(&'static str, String)> {
+        let Some(change) = self.selected() else {
+            return Vec::new();
+        };
+        let name = Path::new(&change.path).file_name().unwrap_or_default().to_string_lossy();
+        vec![
+            ("file name", name.into_owned()),
+            ("relative path", change.path.clone()),
+            ("absolute path", self.root.join(&change.path).display().to_string()),
+        ]
+    }
+
+    fn on_mouse(&mut self, mouse: MouseEvent) {
+        if self.copy_menu.is_some() {
+            return;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollDown => self.scroll_diff(LINES_PER_WHEEL_NOTCH),
+            MouseEventKind::ScrollUp => self.scroll_diff(-LINES_PER_WHEEL_NOTCH),
+            MouseEventKind::Down(MouseButton::Left) => self.click(mouse.column, mouse.row),
+            _ => {}
+        }
+    }
+
+    fn selected(&self) -> Option<&Change> {
+        self.list.selected().and_then(|i| self.changes.get(i))
+    }
+
+    fn apply_status(&mut self, status: Status) {
+        let previous = self.selected().map(|c| c.path.clone());
+        self.loaded = true;
+        self.branch = status.branch;
+        self.changes = status.changes;
+        let same_file = previous.and_then(|p| self.changes.iter().position(|c| c.path == p));
+        let nearest = || self.list.selected().unwrap_or(0).min(self.changes.len() - 1);
+        let index = (!self.changes.is_empty()).then(|| same_file.unwrap_or_else(nearest));
+        self.list.select(index);
+        self.show_selected_diff();
+    }
+
+    fn select_by(&mut self, delta: i32) {
+        if self.changes.is_empty() {
+            return;
+        }
+        let current = self.list.selected().unwrap_or(0) as i32;
+        let next = (current + delta).clamp(0, self.changes.len() as i32 - 1) as usize;
+        self.select(next);
+    }
+
+    fn select(&mut self, index: usize) {
+        if Some(index) != self.list.selected() {
+            self.list.select(Some(index));
+            self.show_selected_diff();
+        }
+    }
+
+    fn click(&mut self, column: u16, row: u16) {
+        let area = self.file_rows;
+        if !area.contains((column, row).into()) {
+            return;
+        }
+        let index = self.list.offset() + (row - area.y) as usize;
+        if index < self.changes.len() {
+            self.select(index);
+        }
+    }
+
+    // Asks for the selected file's diff; an older diff stays only while it is of the same file.
+    fn show_selected_diff(&mut self) {
+        let selected = self.selected().cloned();
+        if selected.as_ref().map(|c| &c.path) != self.diff_path.as_ref() {
+            self.diff_path = None;
+            self.diff_scroll = 0;
+            self.diff = if selected.is_some() { String::new() } else { "No changes against HEAD.".to_string() };
+        }
+        if let Some(change) = selected {
+            self.git.diff(&change);
+        }
+    }
+
+    fn apply_diff(&mut self, path: String, text: String) {
+        if self.selected().map(|c| &c.path) != Some(&path) {
+            return;
+        }
+        let same_file = self.diff_path.as_ref() == Some(&path);
+        self.diff = text;
+        self.diff_path = Some(path);
+        if same_file {
+            self.scroll_diff(0);
+        } else {
+            self.diff_scroll = 0;
+        }
+    }
+
+    fn scroll_diff(&mut self, delta: i32) {
+        let max = self.diff.lines().count().saturating_sub(1) as i32;
+        self.diff_scroll = (self.diff_scroll as i32 + delta).clamp(0, max.max(0)) as u16;
+    }
+
+    fn toggle_stage(&mut self) {
+        if let Some(change) = self.selected() {
+            self.git.toggle_stage(change);
+        }
+    }
+
+    fn edit_in_nvim(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        let Some(path) = self.selected().map(|c| self.root.join(&c.path)) else {
+            return Ok(());
+        };
+        leave_tui();
+        let status = Command::new("nvim").arg(&path).current_dir(&self.root).status();
+        *terminal = enter_tui();
+        terminal.clear()?;
+        self.message = match status {
+            Ok(s) if s.success() => String::new(),
+            Ok(s) => format!("nvim exited with {s}"),
+            Err(err) => format!("cannot run nvim: {err}"),
+        };
+        self.git.refresh();
+        Ok(())
+    }
+
+    fn open_in_zed(&mut self) {
+        let spawned = Command::new("zed")
+            .arg(&self.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        self.message = match spawned {
+            Ok(mut child) => {
+                std::thread::spawn(move || child.wait());
+                format!("opened {} in Zed", self.root.display())
+            }
+            Err(err) => format!("cannot run zed: {err}"),
+        };
+    }
+
+    fn draw(&mut self, frame: &mut Frame) {
+        let [main, status] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
+        let [left, diff] =
+            Layout::horizontal([Constraint::Percentage(30), Constraint::Fill(1)]).areas(main);
+        let [files, branch] = Layout::vertical([Constraint::Fill(1), Constraint::Length(4)]).areas(left);
+        self.draw_files(frame, files);
+        self.draw_branch(frame, branch);
+        self.draw_diff(frame, diff);
+
+        let help = "j/k select  space stage/unstage  y copy  J/K Ctrl-d/u scroll  e nvim  o zed  q quit";
+        let text = if self.message.is_empty() { help.to_string() } else { format!("{}  |  {help}", self.message) };
+        frame.render_widget(Paragraph::new(text).dark_gray(), status);
+        self.draw_copy_menu(frame);
+    }
+
+    fn draw_copy_menu(&mut self, frame: &mut Frame) {
+        let choices = self.copy_choices();
+        let Some(menu) = self.copy_menu.as_mut() else {
+            return;
+        };
+        let items: Vec<ListItem> = choices
+            .iter()
+            .enumerate()
+            .map(|(i, (label, text))| {
+                Line::from(vec![
+                    Span::raw(format!("{} {label:<14}", i + 1)).bold(),
+                    Span::raw(text.clone()),
+                ])
+                .into()
+            })
+            .collect();
+        let width = choices.iter().map(|(_, t)| t.chars().count()).max().unwrap_or(0) as u16 + 22;
+        let area = frame.area().centered(Constraint::Length(width.min(frame.area().width)), Constraint::Length(5));
+        let list = List::new(items)
+            .block(Block::bordered().title(" Copy (1-3, enter, esc) "))
+            .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        frame.render_widget(Clear, area);
+        frame.render_stateful_widget(list, area, menu);
+    }
+
+    fn draw_files(&mut self, frame: &mut Frame, area: Rect) {
+        let items: Vec<ListItem> = self
+            .changes
+            .iter()
+            .map(|c| {
+                Line::from(vec![
+                    Span::styled(c.status.replace(' ', "·"), status_color(&c.status)),
+                    Span::raw(" "),
+                    Span::raw(c.path.clone()),
+                ])
+                .into()
+            })
+            .collect();
+        let title = if self.loaded { format!(" Changes ({}) ", self.changes.len()) } else { " Changes ".to_string() };
+        let block = Block::bordered().title(title);
+        self.file_rows = block.inner(area);
+        let list = List::new(items)
+            .block(block)
+            .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        frame.render_stateful_widget(list, area, &mut self.list);
+    }
+
+    fn draw_branch(&self, frame: &mut Frame, area: Rect) {
+        let b = &self.branch;
+        let mut name = vec![Span::styled(b.name.clone(), Style::new().fg(Color::Green).bold())];
+        match &b.upstream {
+            Some(upstream) => {
+                name.push(Span::raw(format!(" → {upstream}")).dark_gray());
+                if b.ahead > 0 {
+                    name.push(Span::raw(format!(" ↑{}", b.ahead)).yellow());
+                }
+                if b.behind > 0 {
+                    name.push(Span::raw(format!(" ↓{}", b.behind)).yellow());
+                }
+            }
+            None => name.push(Span::raw(" (no upstream)").dark_gray()),
+        }
+        let head = Line::raw(b.last_commit.clone().unwrap_or_else(|| "no commits yet".to_string()));
+        let panel = Paragraph::new(vec![Line::from(name), head]).block(Block::bordered().title(" Branch "));
+        frame.render_widget(panel, area);
+    }
+
+    fn draw_diff(&mut self, frame: &mut Frame, area: Rect) {
+        let block = Block::bordered().title(self.selected().map(|c| format!(" {} ", c.path)).unwrap_or_default());
+        self.diff_height = block.inner(area).height;
+        let lines: Vec<Line> = self.diff.lines().map(diff_line).collect();
+        frame.render_widget(Paragraph::new(lines).block(block).scroll((self.diff_scroll, 0)), area);
+    }
+}
+
+fn copy_to_clipboard(text: &str) -> Result<()> {
+    let mut pbcopy = Command::new("pbcopy").stdin(Stdio::piped()).spawn()?;
+    pbcopy.stdin.take().expect("stdin is piped").write_all(text.as_bytes())?;
+    pbcopy.wait()?;
+    Ok(())
+}
+
+fn status_color(status: &str) -> Style {
+    match status {
+        "??" => Style::new().fg(Color::Magenta),
+        s if s.contains('D') => Style::new().fg(Color::Red),
+        s if s.contains('A') => Style::new().fg(Color::Green),
+        _ => Style::new().fg(Color::Yellow),
+    }
+}
+
+fn diff_line(line: &str) -> Line<'_> {
+    let is_header = ["+++", "---", "diff ", "index "].iter().any(|p| line.starts_with(p));
+    let style = if is_header {
+        Style::new().add_modifier(Modifier::BOLD)
+    } else if line.starts_with('+') {
+        Style::new().fg(Color::Green)
+    } else if line.starts_with('-') {
+        Style::new().fg(Color::Red)
+    } else if line.starts_with("@@") {
+        Style::new().fg(Color::Cyan)
+    } else {
+        Style::new()
+    };
+    Line::styled(line.replace('\t', TAB_AS_SPACES), style)
+}
