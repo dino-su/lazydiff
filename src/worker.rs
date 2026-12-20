@@ -18,7 +18,12 @@ enum Request {
     FilesChanged(Vec<PathBuf>),
     Refresh,
     Diff(Change),
+    Edit(Edit),
+}
+
+enum Edit {
     ToggleStage(Change),
+    Discard(String),
 }
 
 // Runs every git command on its own thread, so keys never wait for git.
@@ -54,7 +59,11 @@ impl GitWorker {
     }
 
     pub fn toggle_stage(&self, change: &Change) {
-        let _ = self.requests.send(Request::ToggleStage(change.clone()));
+        let _ = self.requests.send(Request::Edit(Edit::ToggleStage(change.clone())));
+    }
+
+    pub fn discard(&self, path: &str) {
+        let _ = self.requests.send(Request::Edit(Edit::Discard(path.to_string())));
     }
 
     pub fn updates(&self) -> Vec<Update> {
@@ -66,7 +75,7 @@ impl GitWorker {
 struct Work {
     changed_paths: Vec<PathBuf>,
     refresh: bool,
-    toggles: Vec<Change>,
+    edits: Vec<Edit>,
     latest_diff: Option<Change>,
 }
 
@@ -76,7 +85,7 @@ impl Work {
             Request::FilesChanged(paths) => self.changed_paths.extend(paths),
             Request::Refresh => self.refresh = true,
             Request::Diff(change) => self.latest_diff = Some(change),
-            Request::ToggleStage(change) => self.toggles.push(change),
+            Request::Edit(edit) => self.edits.push(edit),
         }
     }
 }
@@ -119,10 +128,19 @@ fn serve(repo: Repo, requests: Receiver<Request>, updates: Sender<Update>) {
             work.add(request);
         }
         let mut sent = Vec::new();
-        for change in &work.toggles {
-            sent.push(Update::Message(match repo.toggle_stage(change) {
-                Ok(Staging::Staged) => format!("staged {}", change.path),
-                Ok(Staging::Unstaged) => format!("unstaged {}", change.path),
+        for edit in &work.edits {
+            let (done, path) = match edit {
+                Edit::ToggleStage(change) => (
+                    repo.toggle_stage(change).map(|staging| match staging {
+                        Staging::Staged => "staged",
+                        Staging::Unstaged => "unstaged",
+                    }),
+                    &change.path,
+                ),
+                Edit::Discard(path) => (repo.discard(path).map(|()| "discarded"), path),
+            };
+            sent.push(Update::Message(match done {
+                Ok(verb) => format!("{verb} {path}"),
                 Err(err) => format!("{err:#}"),
             }));
         }
@@ -130,7 +148,7 @@ fn serve(repo: Repo, requests: Receiver<Request>, updates: Sender<Update>) {
             burst.note(Instant::now());
         }
         let refresh_due = burst.refresh_due().is_some_and(|due| due <= Instant::now());
-        if work.refresh || !work.toggles.is_empty() || refresh_due {
+        if work.refresh || !work.edits.is_empty() || refresh_due {
             burst = Burst::default();
             sent.push(Update::Status(repo.status()));
         }

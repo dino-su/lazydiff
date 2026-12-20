@@ -102,6 +102,84 @@ Feature: The file list
       When I press "Enter"
       Then the file list MUST still show "·M a.txt"
 
+  Rule: "d" discards every change to the selected file against HEAD, after I confirm with "y"
+
+    Scenario: "d" asks before it discards
+      Given "a.txt" is selected and shows "·M a.txt"
+      When I press "d"
+      Then the discard prompt MUST ask "Discard all changes to a.txt? y/n"
+      And the file list MUST still show "·M a.txt"
+
+    Scenario Outline: "y" makes the file match HEAD again
+      Given the selected file shows "<before>"
+      When I press "d" and then "y"
+      Then the file list MUST NOT show "<path>"
+      And `git status --short` MUST NOT list "<path>"
+      And the file "<path>" MUST <on disk>
+      And the status line MUST say "discarded <path>"
+
+      Examples:
+        | before     | path    | on disk                           |
+        | ·M a.txt   | a.txt   | hold its HEAD content             |
+        | M· q.txt   | q.txt   | hold its HEAD content             |
+        | MM m.txt   | m.txt   | hold its HEAD content             |
+        | ·D c.txt   | c.txt   | exist again with its HEAD content |
+        | A· new.txt | new.txt | not exist                         |
+        | AM new.txt | new.txt | not exist                         |
+        | ?? u.txt   | u.txt   | not exist                         |
+
+    Scenario: Discarding a staged rename restores the old file
+      Given the selected file shows "R· r.txt", renamed from "old.txt"
+      When I press "d" and then "y"
+      Then the file "r.txt" MUST NOT exist
+      And the file "old.txt" MUST hold its HEAD content
+      And `git status --short` MUST list neither "r.txt" nor "old.txt"
+
+    Scenario: Discarding works before the first commit
+      Given a repository with no commits where "x.txt" is staged
+      When I press "d" and then "y" on "A· x.txt"
+      Then the file "x.txt" MUST NOT exist
+      And the file list MUST be titled "Changes (0)"
+
+    Scenario Outline: Any key other than "y" keeps the changes
+      Given "a.txt" is selected and shows "·M a.txt"
+      When I press "d" and then "<key>"
+      Then the discard prompt MUST close
+      And the file list MUST still show "·M a.txt"
+      And lazydiff MUST keep running
+
+      Examples:
+        | key    |
+        | n      |
+        | Esc    |
+        | q      |
+        | Ctrl-y |
+
+    Scenario: The mouse does nothing while the discard prompt is open
+      Given "a.txt" is selected and the discard prompt is open
+      When I click "c.txt" in the file list
+      Then "a.txt" MUST stay selected
+      And the discard prompt MUST stay open
+
+    Scenario: "y" discards the file the prompt names, even if the list changed
+      Given the discard prompt asks "Discard all changes to b.txt? y/n"
+      When another program restores "b.txt" to its HEAD content and "c.txt" becomes selected
+      And I press "y"
+      Then "c.txt" MUST keep its changes
+
+    Scenario: "y" discards the file as it is when I confirm, not as it was when the prompt opened
+      Given the discard prompt asks "Discard all changes to u.txt? y/n" while the file list shows "?? u.txt"
+      When another program runs `git add u.txt`
+      And I press "y"
+      Then the file "u.txt" MUST NOT exist
+      And `git status --short` MUST NOT list "u.txt"
+
+    Scenario: "Ctrl-d" still scrolls the diff
+      Given the diff pane shows a 200-line diff from the top
+      When I press "Ctrl-d"
+      Then the diff pane MUST scroll down
+      And the discard prompt MUST NOT open
+
   Rule: "y" copies the selected file's name or path, in the form I choose
 
     Scenario Outline: Choosing how to copy

@@ -113,6 +113,26 @@ impl Repo {
         Ok(Staging::Unstaged)
     }
 
+    // Makes the file match HEAD in the index and the work tree; a file HEAD lacks is deleted.
+    // Reads the file's status afresh, because it may have changed since the user asked.
+    pub fn discard(&self, path: &str) -> Result<()> {
+        let Some(change) = self.status()?.changes.into_iter().find(|c| c.path == path) else {
+            return Ok(());
+        };
+        if change.is_untracked() {
+            return std::fs::remove_file(self.root.join(&change.path))
+                .with_context(|| format!("cannot delete {}", change.path));
+        }
+        if !self.has_head() {
+            self.git(&["rm", "--force", "--quiet", "--", &change.path])?;
+            return Ok(());
+        }
+        let mut args = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--", &change.path];
+        args.extend(change.renamed_from.as_deref());
+        self.git(&args)?;
+        Ok(())
+    }
+
     // Writes inside .git count, because commits, checkouts and fetches happen there.
     pub fn affects_status(&self, paths: &[PathBuf]) -> bool {
         let git_dir = self.root.join(".git");

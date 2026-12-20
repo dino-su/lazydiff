@@ -65,6 +65,8 @@ struct App {
     diff_height: u16,
     file_rows: Rect,
     copy_menu: Option<ListState>,
+    // The path alone: the worker decides how to discard from the file's status when "y" arrives.
+    discard_prompt: Option<String>,
     message: String,
     quit: bool,
 }
@@ -84,6 +86,7 @@ impl App {
             diff_height: 0,
             file_rows: Rect::default(),
             copy_menu: None,
+            discard_prompt: None,
             message: String::new(),
             quit: false,
         }
@@ -121,6 +124,12 @@ impl App {
             self.on_copy_menu_key(key);
             return Ok(());
         }
+        if let Some(path) = self.discard_prompt.take() {
+            if key.code == KeyCode::Char('y') && key.modifiers.is_empty() {
+                self.git.discard(&path);
+            }
+            return Ok(());
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let half = (self.diff_height / 2).max(1);
         match key.code {
@@ -138,6 +147,7 @@ impl App {
             KeyCode::Char('y') if self.selected().is_some() => {
                 self.copy_menu = Some(ListState::default().with_selected(Some(0)))
             }
+            KeyCode::Char('d') => self.discard_prompt = self.selected().map(|c| c.path.clone()),
             _ => {}
         }
         Ok(())
@@ -183,7 +193,7 @@ impl App {
     }
 
     fn on_mouse(&mut self, mouse: MouseEvent) {
-        if self.copy_menu.is_some() {
+        if self.copy_menu.is_some() || self.discard_prompt.is_some() {
             return;
         }
         match mouse.kind {
@@ -317,10 +327,29 @@ impl App {
         self.draw_branch(frame, branch);
         self.draw_diff(frame, diff);
 
-        let help = "j/k select  space stage/unstage  y copy  J/K Ctrl-d/u scroll  e nvim  o zed  q quit";
+        let help = "j/k select  space stage/unstage  d discard  y copy  J/K Ctrl-d/u scroll  e nvim  o zed  q quit";
         let text = if self.message.is_empty() { help.to_string() } else { format!("{}  |  {help}", self.message) };
         frame.render_widget(Paragraph::new(text).dark_gray(), status);
         self.draw_copy_menu(frame);
+        self.draw_discard_prompt(frame);
+    }
+
+    fn draw_discard_prompt(&self, frame: &mut Frame) {
+        let Some(path) = &self.discard_prompt else {
+            return;
+        };
+        // Red frame warns; the question stays plain so the path and the keys are easy to read.
+        let question = Line::from(vec![
+            Span::raw("Discard all changes to "),
+            Span::raw(path.as_str()).bold(),
+            Span::raw("? "),
+            Span::raw("y/n").yellow().bold(),
+        ]);
+        let width = question.width() as u16 + 4;
+        let area = frame.area().centered(Constraint::Length(width.min(frame.area().width)), Constraint::Length(3));
+        let prompt = Paragraph::new(question).block(Block::bordered().title(" Discard ").border_style(Style::new().red()).title_style(Style::new().red().bold()));
+        frame.render_widget(Clear, area);
+        frame.render_widget(prompt, area);
     }
 
     fn draw_copy_menu(&mut self, frame: &mut Frame) {
