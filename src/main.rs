@@ -382,8 +382,10 @@ impl App {
             .changes
             .iter()
             .map(|c| {
+                let [staged, unstaged] = status_spans(&c.status);
                 Line::from(vec![
-                    Span::styled(c.status.replace(' ', "·"), status_color(&c.status)),
+                    staged,
+                    unstaged,
                     Span::raw(" "),
                     Span::raw(c.path.clone()),
                 ])
@@ -434,19 +436,26 @@ fn copy_to_clipboard(text: &str) -> Result<()> {
     Ok(())
 }
 
-fn status_color(status: &str) -> Style {
-    match status {
-        "??" => Style::new().fg(Color::Magenta),
-        s if s.contains('D') => Style::new().fg(Color::Red),
-        s if s.contains('A') => Style::new().fg(Color::Green),
-        _ => Style::new().fg(Color::Yellow),
+// Colors the staged and unstaged columns apart, as `git status` does, so "MM" shows which half is staged.
+fn status_spans(status: &str) -> [Span<'static>; 2] {
+    if status == "??" {
+        return ["?".magenta(), "?".magenta()];
     }
+    let column = |c: char, style: Style| match c {
+        ' ' => Span::raw("·").dark_gray(),
+        c => Span::styled(c.to_string(), style),
+    };
+    let mut chars = status.chars();
+    let staged = chars.next().unwrap_or(' ');
+    let unstaged = chars.next().unwrap_or(' ');
+    [column(staged, Style::new().green()), column(unstaged, Style::new().red())]
 }
 
 fn diff_line(line: &str) -> Line<'_> {
     let is_header = ["+++", "---", "diff ", "index "].iter().any(|p| line.starts_with(p));
+    // Headers recede so the hunks carry the eye.
     let style = if is_header {
-        Style::new().add_modifier(Modifier::BOLD)
+        Style::new().fg(Color::DarkGray)
     } else if line.starts_with('+') {
         Style::new().fg(Color::Green)
     } else if line.starts_with('-') {
