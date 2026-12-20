@@ -52,10 +52,9 @@ fn leave_tui() {
     ratatui::restore();
 }
 
-// A row of the file list: a nested repository's section header, or a changed file by its index.
 enum Row {
     Header(String),
-    File(usize),
+    File(Change),
 }
 
 struct App {
@@ -64,18 +63,16 @@ struct App {
     loaded: bool,
     // Each repository's folder and branch, the outer repository first with an empty folder.
     branches: Vec<(String, Branch)>,
-    changes: Vec<Change>,
     rows: Vec<Row>,
     // Selects and scrolls rows, so a selected index always names a file row.
     list: ListState,
     diff: String,
-    diff_path: Option<String>,
+    diff_of: Option<Change>,
     diff_scroll: u16,
     diff_height: u16,
     file_rows: Rect,
     copy_menu: Option<ListState>,
-    // The path alone: the worker decides how to discard from the file's status when "y" arrives.
-    discard_prompt: Option<String>,
+    discard_prompt: Option<Change>,
     message: String,
     quit: bool,
 }
@@ -87,11 +84,10 @@ impl App {
             git,
             loaded: false,
             branches: Vec::new(),
-            changes: Vec::new(),
             rows: Vec::new(),
             list: ListState::default(),
             diff: String::new(),
-            diff_path: None,
+            diff_of: None,
             diff_scroll: 0,
             diff_height: 0,
             file_rows: Rect::default(),
@@ -124,7 +120,7 @@ impl App {
         match update {
             Update::Status(Ok(status)) => self.apply_status(status),
             Update::Status(Err(err)) => self.message = format!("{err:#}"),
-            Update::Diff { path, text } => self.apply_diff(path, text),
+            Update::Diff { change, text } => self.apply_diff(change, text),
             Update::Message(message) => self.message = message,
         }
     }
@@ -134,9 +130,9 @@ impl App {
             self.on_copy_menu_key(key);
             return Ok(());
         }
-        if let Some(path) = self.discard_prompt.take() {
+        if let Some(change) = self.discard_prompt.take() {
             if key.code == KeyCode::Char('y') && key.modifiers.is_empty() {
-                self.git.discard(&path);
+                self.git.discard(&change);
             }
             return Ok(());
         }
@@ -157,7 +153,7 @@ impl App {
             KeyCode::Char('y') if self.selected().is_some() => {
                 self.copy_menu = Some(ListState::default().with_selected(Some(0)))
             }
-            KeyCode::Char('d') => self.discard_prompt = self.selected().map(|c| c.path.clone()),
+            KeyCode::Char('d') => self.discard_prompt = self.selected().cloned(),
             _ => {}
         }
         Ok(())
@@ -195,11 +191,9 @@ impl App {
             return Vec::new();
         };
         let name = Path::new(&change.path).file_name().unwrap_or_default().to_string_lossy();
-        vec![
-            ("file name", name.into_owned()),
-            ("relative path", change.path.clone()),
-            ("absolute path", self.root.join(&change.path).display().to_string()),
-        ]
+        let path = change.path_from_root();
+        let absolute = self.root.join(&path).display().to_string();
+        vec![("file name", name.into_owned()), ("relative path", path), ("absolute path", absolute)]
     }
 
     fn on_mouse(&mut self, mouse: MouseEvent) {
@@ -215,51 +209,51 @@ impl App {
     }
 
     fn selected(&self) -> Option<&Change> {
-        self.selected_index().and_then(|i| self.changes.get(i))
-    }
-
-    fn selected_index(&self) -> Option<usize> {
         match self.rows.get(self.list.selected()?) {
-            Some(Row::File(index)) => Some(*index),
+            Some(Row::File(change)) => Some(change),
             _ => None,
         }
     }
 
+    fn rows_holding_files(&self) -> Vec<usize> {
+        (0..self.rows.len()).filter(|&i| matches!(self.rows[i], Row::File(_))).collect()
+    }
+
+    fn files_before_selected(&self, files: &[usize]) -> Option<usize> {
+        let row = self.list.selected()?;
+        files.iter().position(|&r| r == row)
+    }
+
     fn apply_status(&mut self, statuses: Vec<Status>) {
-        let previous = self.selected().map(|c| c.path.clone());
-        let previous_index = self.selected_index().unwrap_or(0);
+        let previous = self.selected().cloned();
+        let files_before = self.files_before_selected(&self.rows_holding_files()).unwrap_or(0);
         self.loaded = true;
         self.branches.clear();
-        self.changes.clear();
         self.rows.clear();
         for status in statuses {
             if !status.dir.is_empty() && !status.changes.is_empty() {
                 self.rows.push(Row::Header(status.dir.clone()));
             }
-            for change in status.changes {
-                self.rows.push(Row::File(self.changes.len()));
-                self.changes.push(change);
-            }
+            self.rows.extend(status.changes.into_iter().map(Row::File));
             self.branches.push((status.dir, status.branch));
         }
-        let same_file = previous.and_then(|p| self.changes.iter().position(|c| c.path == p));
-        let nearest = || previous_index.min(self.changes.len() - 1);
-        let index = (!self.changes.is_empty()).then(|| same_file.unwrap_or_else(nearest));
-        self.list.select(index.map(|i| self.row_of(i)));
+        let files = self.rows_holding_files();
+        let same_file = previous.and_then(|p| {
+            files.iter().copied().find(|&r| matches!(&self.rows[r], Row::File(c) if c.is_same_file(&p)))
+        });
+        let nearest = || files.get(files_before.min(files.len().saturating_sub(1))).copied();
+        self.list.select(same_file.or_else(nearest));
         self.show_selected_diff();
     }
 
-    fn row_of(&self, index: usize) -> usize {
-        self.rows.iter().position(|r| matches!(r, Row::File(i) if *i == index)).expect("every file has a row")
-    }
-
     fn select_by(&mut self, delta: i32) {
-        if self.changes.is_empty() {
+        let files = self.rows_holding_files();
+        if files.is_empty() {
             return;
         }
-        let current = self.selected_index().unwrap_or(0) as i32;
-        let next = (current + delta).clamp(0, self.changes.len() as i32 - 1) as usize;
-        self.select(self.row_of(next));
+        let current = self.files_before_selected(&files).unwrap_or(0) as i32;
+        let next = (current + delta).clamp(0, files.len() as i32 - 1) as usize;
+        self.select(files[next]);
     }
 
     fn select(&mut self, row: usize) {
@@ -283,8 +277,9 @@ impl App {
     // Asks for the selected file's diff; an older diff stays only while it is of the same file.
     fn show_selected_diff(&mut self) {
         let selected = self.selected().cloned();
-        if selected.as_ref().map(|c| &c.path) != self.diff_path.as_ref() {
-            self.diff_path = None;
+        let same_file = matches!((&selected, &self.diff_of), (Some(s), Some(d)) if s.is_same_file(d));
+        if !same_file {
+            self.diff_of = None;
             self.diff_scroll = 0;
             self.diff = if selected.is_some() { String::new() } else { "No changes against HEAD.".to_string() };
         }
@@ -293,13 +288,13 @@ impl App {
         }
     }
 
-    fn apply_diff(&mut self, path: String, text: String) {
-        if self.selected().map(|c| &c.path) != Some(&path) {
+    fn apply_diff(&mut self, change: Change, text: String) {
+        if !self.selected().is_some_and(|c| c.is_same_file(&change)) {
             return;
         }
-        let same_file = self.diff_path.as_ref() == Some(&path);
+        let same_file = self.diff_of.as_ref().is_some_and(|d| d.is_same_file(&change));
         self.diff = text;
-        self.diff_path = Some(path);
+        self.diff_of = Some(change);
         if same_file {
             self.scroll_diff(0);
         } else {
@@ -319,7 +314,7 @@ impl App {
     }
 
     fn edit_in_nvim(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
-        let Some(path) = self.selected().map(|c| self.root.join(&c.path)) else {
+        let Some(path) = self.selected().map(|c| self.root.join(c.path_from_root())) else {
             return Ok(());
         };
         leave_tui();
@@ -370,13 +365,13 @@ impl App {
     }
 
     fn draw_discard_prompt(&self, frame: &mut Frame) {
-        let Some(path) = &self.discard_prompt else {
+        let Some(path) = self.discard_prompt.as_ref().map(Change::path_from_root) else {
             return;
         };
         // Red frame warns; the question stays plain so the path and the keys are easy to read.
         let question = Line::from(vec![
             Span::raw("Discard all changes to "),
-            Span::raw(path.as_str()).bold(),
+            Span::raw(path).bold(),
             Span::raw("? "),
             Span::raw("y/n").yellow().bold(),
         ]);
@@ -413,25 +408,19 @@ impl App {
     }
 
     fn draw_files(&mut self, frame: &mut Frame, area: Rect) {
-        // Under a header, a path drops the folder that the header already shows.
-        let mut dir = "";
         let items: Vec<ListItem> = self
             .rows
             .iter()
             .map(|row| match row {
-                Row::Header(header) => {
-                    dir = header;
-                    Line::from(Span::raw(header.clone()).bold()).into()
-                }
-                Row::File(index) => {
-                    let c = &self.changes[*index];
+                Row::Header(dir) => Line::from(Span::raw(dir.clone()).bold()).into(),
+                Row::File(c) => {
                     let [staged, unstaged] = status_spans(&c.status);
-                    let path = c.path.strip_prefix(dir).unwrap_or(&c.path);
-                    Line::from(vec![staged, unstaged, Span::raw(" "), Span::raw(path.to_string())]).into()
+                    Line::from(vec![staged, unstaged, Span::raw(" "), Span::raw(c.path.clone())]).into()
                 }
             })
             .collect();
-        let title = if self.loaded { format!(" Changes ({}) ", self.changes.len()) } else { " Changes ".to_string() };
+        let count = self.rows_holding_files().len();
+        let title = if self.loaded { format!(" Changes ({count}) ") } else { " Changes ".to_string() };
         let block = Block::bordered().title(title);
         self.file_rows = block.inner(area);
         let list = List::new(items)
@@ -446,7 +435,8 @@ impl App {
     }
 
     fn draw_diff(&mut self, frame: &mut Frame, area: Rect) {
-        let block = Block::bordered().title(self.selected().map(|c| format!(" {} ", c.path)).unwrap_or_default());
+        let title = self.selected().map(|c| format!(" {} ", c.path_from_root())).unwrap_or_default();
+        let block = Block::bordered().title(title);
         self.diff_height = block.inner(area).height;
         let lines: Vec<Line> = self.diff.lines().map(diff_line).collect();
         frame.render_widget(Paragraph::new(lines).block(block).scroll((self.diff_scroll, 0)), area);

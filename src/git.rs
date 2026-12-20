@@ -7,12 +7,21 @@ const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {
+    pub repo_dir: String,
     pub status: String,
     pub path: String,
     pub renamed_from: Option<String>,
 }
 
 impl Change {
+    pub fn path_from_root(&self) -> String {
+        format!("{}{}", self.repo_dir, self.path)
+    }
+
+    pub fn is_same_file(&self, other: &Change) -> bool {
+        self.repo_dir == other.repo_dir && self.path == other.path
+    }
+
     pub fn is_untracked(&self) -> bool {
         self.status == "??"
     }
@@ -44,7 +53,6 @@ pub enum Staging {
 }
 
 // The outer repository first, then each nested repository found when lazydiff started.
-// Every path in and out is relative to the outer root, so callers never pick a repository.
 pub struct Repos {
     repos: Vec<Repo>,
 }
@@ -69,15 +77,15 @@ impl Repos {
     }
 
     pub fn diff(&self, change: &Change) -> Result<String> {
-        self.owner(&change.path).diff(change)
+        self.holder(change).diff(change)
     }
 
     pub fn toggle_stage(&self, change: &Change) -> Result<Staging> {
-        self.owner(&change.path).toggle_stage(change)
+        self.holder(change).toggle_stage(change)
     }
 
-    pub fn discard(&self, path: &str) -> Result<()> {
-        self.owner(path).discard(path)
+    pub fn discard(&self, change: &Change) -> Result<()> {
+        self.holder(change).discard(&change.path)
     }
 
     pub fn affects_status(&self, paths: &[PathBuf]) -> bool {
@@ -96,8 +104,9 @@ impl Repos {
         false
     }
 
-    fn owner(&self, path: &str) -> &Repo {
-        self.repos.iter().rev().find(|r| path.starts_with(&r.dir)).expect("the outer repository holds every path")
+    fn holder(&self, change: &Change) -> &Repo {
+        let holder = self.repos.iter().find(|r| r.dir == change.repo_dir);
+        holder.expect("every change comes from one of these repositories")
     }
 }
 
@@ -151,10 +160,9 @@ impl Repo {
                 continue;
             }
             let status = entry[..2].to_string();
-            let path = format!("{}{}", self.dir, &entry[3..]);
-            let renamed_from =
-                status.contains(['R', 'C']).then(|| fields.next().map(|p| format!("{}{p}", self.dir))).flatten();
-            changes.push(Change { status, path, renamed_from });
+            let path = entry[3..].to_string();
+            let renamed_from = status.contains(['R', 'C']).then(|| fields.next().map(str::to_string)).flatten();
+            changes.push(Change { repo_dir: self.dir.clone(), status, path, renamed_from });
         }
         changes.sort_by(|a, b| a.path.cmp(&b.path));
         branch.last_commit = self.git(&["log", "-1", "--format=%h %s"]).ok().map(|s| s.trim_end().to_string());
@@ -162,7 +170,6 @@ impl Repo {
     }
 
     fn diff(&self, change: &Change) -> Result<String> {
-        let change = &self.local(change);
         if change.is_untracked() {
             return self.git_any_exit(&["diff", "--no-index", "--", "/dev/null", &change.path]);
         }
@@ -173,7 +180,6 @@ impl Repo {
     }
 
     fn toggle_stage(&self, change: &Change) -> Result<Staging> {
-        let change = &self.local(change);
         if change.has_unstaged() {
             // Only the new path: git refuses an add that names a staged rename's old path.
             self.git(&["add", "--all", "--", &change.path])?;
@@ -192,7 +198,7 @@ impl Repo {
     // Makes the file match HEAD in the index and the work tree; a file HEAD lacks is deleted.
     // Reads the file's status afresh, because it may have changed since the user asked.
     fn discard(&self, path: &str) -> Result<()> {
-        let Some(change) = self.status()?.changes.iter().find(|c| c.path == path).map(|c| self.local(c)) else {
+        let Some(change) = self.status()?.changes.into_iter().find(|c| c.path == path) else {
             return Ok(());
         };
         if change.is_untracked() {
@@ -207,16 +213,6 @@ impl Repo {
         args.extend(change.renamed_from.as_deref());
         self.git(&args)?;
         Ok(())
-    }
-
-    // Git runs inside this repository, so it needs the paths without the outer folder.
-    fn local(&self, change: &Change) -> Change {
-        let strip = |p: &str| p.strip_prefix(self.dir.as_str()).unwrap_or(p).to_string();
-        Change {
-            status: change.status.clone(),
-            path: strip(&change.path),
-            renamed_from: change.renamed_from.as_deref().map(strip),
-        }
     }
 
     // Writes inside .git count, because commits, checkouts and fetches happen there.

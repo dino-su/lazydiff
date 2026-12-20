@@ -10,7 +10,7 @@ const LONGEST_WAIT_FOR_REFRESH: Duration = Duration::from_millis(500);
 
 pub enum Update {
     Status(Result<Vec<Status>>),
-    Diff { path: String, text: String },
+    Diff { change: Change, text: String },
     Message(String),
 }
 
@@ -23,7 +23,7 @@ enum Request {
 
 enum Edit {
     ToggleStage(Change),
-    Discard(String),
+    Discard(Change),
 }
 
 // Runs every git command on its own thread, so keys never wait for git.
@@ -62,8 +62,8 @@ impl GitWorker {
         let _ = self.requests.send(Request::Edit(Edit::ToggleStage(change.clone())));
     }
 
-    pub fn discard(&self, path: &str) {
-        let _ = self.requests.send(Request::Edit(Edit::Discard(path.to_string())));
+    pub fn discard(&self, change: &Change) {
+        let _ = self.requests.send(Request::Edit(Edit::Discard(change.clone())));
     }
 
     pub fn updates(&self) -> Vec<Update> {
@@ -129,18 +129,18 @@ fn serve(repos: Repos, requests: Receiver<Request>, updates: Sender<Update>) {
         }
         let mut sent = Vec::new();
         for edit in &work.edits {
-            let (done, path) = match edit {
+            let (done, change) = match edit {
                 Edit::ToggleStage(change) => (
                     repos.toggle_stage(change).map(|staging| match staging {
                         Staging::Staged => "staged",
                         Staging::Unstaged => "unstaged",
                     }),
-                    &change.path,
+                    change,
                 ),
-                Edit::Discard(path) => (repos.discard(path).map(|()| "discarded"), path),
+                Edit::Discard(change) => (repos.discard(change).map(|()| "discarded"), change),
             };
             sent.push(Update::Message(match done {
-                Ok(verb) => format!("{verb} {path}"),
+                Ok(verb) => format!("{verb} {}", change.path_from_root()),
                 Err(err) => format!("{err:#}"),
             }));
         }
@@ -154,7 +154,7 @@ fn serve(repos: Repos, requests: Receiver<Request>, updates: Sender<Update>) {
         }
         if let Some(change) = work.latest_diff {
             let text = repos.diff(&change).unwrap_or_else(|err| format!("{err:#}"));
-            sent.push(Update::Diff { path: change.path, text });
+            sent.push(Update::Diff { change, text });
         }
         for update in sent {
             if updates.send(update).is_err() {
