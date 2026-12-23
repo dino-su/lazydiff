@@ -662,6 +662,24 @@ sc_live_fetch() {
   check "↓1 within 1 s" shows "↓1" 1
 }
 
+sc_live_worktree() {
+  committed
+  git worktree add -q -b linked "$WORK/linked$N" && cd "$WORK/linked$N" || return
+  echo x >>a.txt
+  start
+  shows "·M a.txt"
+  git add a.txt
+  check "git add within 1 s" shows "M· a.txt" 1
+  git restore --staged a.txt
+  check "unstage within 1 s" shows "·M a.txt" 1
+  git checkout -q -b feature
+  check "checkout within 1 s" shows "feature (no upstream)" 1
+  git add a.txt
+  shows "M· a.txt"
+  git commit -qm all
+  check "commit within 1 s" shows "Changes (0)" 1
+}
+
 sc_keeps_selection() {
   committed
   echo x >>a.txt && echo x >>b.txt
@@ -960,6 +978,7 @@ run "branch panel: no commits yet" sc_branch_no_commits
 run "branch panel: a nested repository's branch is shown" sc_branch_nested
 run "view: changes from another program appear within 1 s" sc_live
 run "view: a fetch shows behind within 1 s" sc_live_fetch
+run "view: git commands in a linked worktree appear within 1 s" sc_live_worktree
 run "view: the selected file stays selected when other files change" sc_keeps_selection
 run "view: the nearest file is selected when the selected file stops changing" sc_nearest
 run "view: a change appears while another program keeps writing" sc_steady_writer

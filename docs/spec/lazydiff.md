@@ -27,6 +27,19 @@ Feature: Review changes against HEAD
         | runs "git fetch" and finds 1 new commit  | "↓1" in the branch panel        |
         | runs "git checkout -b feature"           | "feature" in the branch panel   |
 
+    Scenario Outline: A git command in a linked worktree appears without a key press
+      Given I start `lazydiff` in a linked worktree made with "git worktree add"
+      And "a.txt" is modified and <before>
+      When another program runs "<command>" in that worktree
+      Then the view MUST show <result> within 1 second
+
+      Examples:
+        | before     | command                    | result                        |
+        | not staged | git add a.txt              | "M· a.txt" in the file list   |
+        | staged     | git restore --staged a.txt | "·M a.txt" in the file list   |
+        | staged     | git commit -m all          | "Changes (0)"                 |
+        | not staged | git checkout -b feature    | "feature" in the branch panel |
+
     Scenario: The selected file stays selected when other files change
       Given "b.txt" is selected
       When another program edits "d.txt"

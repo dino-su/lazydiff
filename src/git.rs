@@ -60,13 +60,27 @@ pub struct Repos {
 impl Repos {
     pub fn open(dir: &Path) -> Result<Repos> {
         let outer = Repo::open(dir)?;
-        let nested: Vec<Repo> =
-            outer.nested_dirs()?.into_iter().map(|dir| Repo { root: outer.root.join(&dir), dir }).collect();
-        Ok(Repos { repos: std::iter::once(outer).chain(nested).collect() })
+        let mut repos = vec![];
+        for dir in outer.nested_dirs()? {
+            repos.push(Repo::at(outer.root.join(&dir), dir)?);
+        }
+        repos.insert(0, outer);
+        Ok(Repos { repos })
     }
 
     pub fn root(&self) -> &Path {
         &self.repos[0].root
+    }
+
+    // A linked worktree keeps its index and branches outside its own folder.
+    pub fn folders_to_watch(&self) -> Vec<&Path> {
+        let mut folders = vec![self.root()];
+        for repo in &self.repos {
+            if !folders.iter().any(|folder| repo.git_dir.starts_with(folder)) {
+                folders.push(&repo.git_dir);
+            }
+        }
+        folders
     }
 
     pub fn status(&self) -> Result<Vec<Status>> {
@@ -89,7 +103,8 @@ impl Repos {
     }
 
     pub fn affects_status(&self, paths: &[PathBuf]) -> bool {
-        if paths.is_empty() {
+        // Writes inside a git directory count, because commits, checkouts and fetches happen there.
+        if paths.is_empty() || paths.iter().any(|p| self.repos.iter().any(|r| p.starts_with(&r.git_dir))) {
             return true;
         }
         let mut left: Vec<PathBuf> = paths.to_vec();
@@ -114,6 +129,8 @@ struct Repo {
     root: PathBuf,
     // The folder from the outer root, such as "wiki/"; empty for the outer repository.
     dir: String,
+    // Shared by all worktrees of the repository, so it also holds each linked worktree's index.
+    git_dir: PathBuf,
 }
 
 impl Repo {
@@ -127,8 +144,15 @@ impl Repo {
         if !out.status.success() {
             bail!("{} is not inside a git repository", dir.display());
         }
-        let root = String::from_utf8(out.stdout)?.trim_end().into();
-        Ok(Repo { root, dir: String::new() })
+        Repo::at(String::from_utf8(out.stdout)?.trim_end().into(), String::new())
+    }
+
+    fn at(root: PathBuf, dir: String) -> Result<Repo> {
+        let mut repo = Repo { root, dir, git_dir: PathBuf::new() };
+        let git_dir = repo.root.join(repo.git(&["rev-parse", "--git-common-dir"])?.trim_end());
+        // The watcher reports real paths, so a path through a symlink would never match them.
+        repo.git_dir = git_dir.canonicalize().with_context(|| format!("cannot open {}", git_dir.display()))?;
+        Ok(repo)
     }
 
     // Only folders that git reports whole count, so a repository inside an ignored folder
@@ -215,12 +239,7 @@ impl Repo {
         Ok(())
     }
 
-    // Writes inside .git count, because commits, checkouts and fetches happen there.
     fn affects_status(&self, paths: &[PathBuf]) -> bool {
-        let git_dir = self.root.join(".git");
-        if paths.is_empty() || paths.iter().any(|p| p.starts_with(&git_dir)) {
-            return true;
-        }
         let mut input = Vec::new();
         for path in paths {
             input.extend(path.as_os_str().as_encoded_bytes());

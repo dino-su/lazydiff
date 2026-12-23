@@ -43,7 +43,9 @@ impl GitWorker {
                 let _ = files_changed.send(Request::FilesChanged(event.paths));
             }
         })?;
-        watcher.watch(repos.root(), RecursiveMode::Recursive)?;
+        for folder in repos.folders_to_watch() {
+            watcher.watch(folder, RecursiveMode::Recursive)?;
+        }
         std::thread::spawn(move || serve(repos, requests_rx, updates_tx));
         let worker = GitWorker { requests, updates, _watcher: watcher };
         worker.refresh();
