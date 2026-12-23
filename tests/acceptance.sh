@@ -502,6 +502,71 @@ sc_diff_lines() {
   done
 }
 
+sc_diff_marks() {
+  committed
+  printf '%s\n' one two three four five >a.txt && git commit -qam "a content"
+  printf '%s\n' one three four five staged >a.txt && git add a.txt
+  printf '%s\n' one three five staged later >a.txt
+  start
+  select_file a.txt
+  check "the title explains the mark" shows "▎ not staged"
+  for line in "│  -two" "│  +staged" "│▎ -four" "│▎ +later"; do
+    check "shows \"$line\"" shows "$line"
+  done
+}
+
+diff_starts_with() {
+  local expected
+  expected=$(printf '%s\n' "$@")
+  [ "$(screen | awk -F'│' -v n=$# 'NR>1 && NR<=n+1{sub(/ +$/,"",$(NF-1)); sub(/^  /,"",$(NF-1)); print $(NF-1)}')" = "$expected" ]
+}
+
+STAGED_BUT_GONE="Staged, but no longer in the work tree:"
+
+sc_diff_staged_but_gone() {
+  committed
+  for f in added removed edited; do printf '%s\n' one two three >$f.txt; done
+  git add . && git commit -qm "three lines"
+  printf '%s\n' one two three S >added.txt
+  printf '%s\n' one three >removed.txt
+  printf '%s\n' one draft three >edited.txt
+  echo new >n.txt
+  git add .
+  printf '%s\n' one two three >added.txt
+  printf '%s\n' one two three >removed.txt
+  printf '%s\n' one final three >edited.txt
+  rm n.txt
+  start
+  for c in "added.txt|+S" "removed.txt|-two" "edited.txt|+draft" "n.txt|+new"; do
+    IFS='|' read -r file line <<<"$c"
+    select_file "$file"
+    check "$file starts with \"$line\"" within 3 diff_starts_with "$STAGED_BUT_GONE" "$line" ""
+  done
+  select_file edited.txt
+  check "edited.txt still shows the later change" shows "▎ +final"
+}
+
+sc_diff_all_staged_kept() {
+  committed
+  echo S >>a.txt && git add a.txt && echo later >>a.txt
+  start
+  select_file a.txt
+  shows "+later"
+  check "nothing is listed first" still_lacks "$STAGED_BUT_GONE"
+}
+
+sc_diff_no_marks() {
+  committed
+  echo changed >>a.txt
+  start
+  select_file a.txt
+  shows "+changed"
+  check "no mark while not staged" still_lacks "▎"
+  git add a.txt
+  shows "M· a.txt"
+  check "no mark once fully staged" still_lacks "▎"
+}
+
 sc_diff_colors() {
   committed
   echo changed >a.txt
@@ -967,6 +1032,10 @@ run "copy: k Enter copies the file name" sc_copy_k_enter
 run "copy: closing the menu without copying" sc_copy_close
 run "copy: the mouse does nothing while the menu is open" sc_copy_mouse
 run "diff pane: staged and unstaged changes together" sc_diff_lines
+run "diff pane: a partly staged file marks the lines that are not staged" sc_diff_marks
+run "diff pane: staged changes that the work tree no longer has are listed first" sc_diff_staged_but_gone
+run "diff pane: nothing is listed first when the work tree has every staged change" sc_diff_all_staged_kept
+run "diff pane: a file that is not partly staged has no marks" sc_diff_no_marks
 run "diff pane: lines are colored by kind" sc_diff_colors
 run "diff pane: scroll keys" sc_scroll_keys
 run "diff pane: the mouse wheel scrolls wherever the pointer is" sc_wheel

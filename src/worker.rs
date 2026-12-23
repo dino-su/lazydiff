@@ -1,4 +1,4 @@
-use crate::git::{Change, Repos, Staging, Status};
+use crate::git::{Change, DiffLine, Repos, Staging, Status};
 use anyhow::Result;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::PathBuf;
@@ -10,7 +10,7 @@ const LONGEST_WAIT_FOR_REFRESH: Duration = Duration::from_millis(500);
 
 pub enum Update {
     Status(Result<Vec<Status>>),
-    Diff { change: Change, text: String },
+    Diff { change: Change, lines: Vec<DiffLine> },
     Message(String),
 }
 
@@ -155,8 +155,8 @@ fn serve(repos: Repos, requests: Receiver<Request>, updates: Sender<Update>) {
             sent.push(Update::Status(repos.status()));
         }
         if let Some(change) = work.latest_diff {
-            let text = repos.diff(&change).unwrap_or_else(|err| format!("{err:#}"));
-            sent.push(Update::Diff { change, text });
+            let lines = repos.diff(&change).unwrap_or_else(|err| DiffLine::unmarked(&format!("{err:#}")));
+            sent.push(Update::Diff { change, lines });
         }
         for update in sent {
             if updates.send(update).is_err() {

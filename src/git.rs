@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -26,6 +27,11 @@ impl Change {
         self.status == "??"
     }
 
+    fn is_partly_staged(&self) -> bool {
+        let is_conflict = self.status.contains('U') || ["AA", "DD"].contains(&self.status.as_str());
+        !is_conflict && !self.is_untracked() && !self.status.contains(' ')
+    }
+
     fn has_unstaged(&self) -> bool {
         !self.status.ends_with(' ')
     }
@@ -45,6 +51,18 @@ pub struct Status {
     pub dir: String,
     pub branch: Branch,
     pub changes: Vec<Change>,
+}
+
+pub struct DiffLine {
+    pub text: String,
+    // Set only in a partly staged file, where staged and unstaged lines need telling apart.
+    pub is_marked_unstaged: bool,
+}
+
+impl DiffLine {
+    pub fn unmarked(text: &str) -> Vec<DiffLine> {
+        text.lines().map(|line| DiffLine { text: line.to_string(), is_marked_unstaged: false }).collect()
+    }
 }
 
 pub enum Staging {
@@ -90,7 +108,7 @@ impl Repos {
         Ok(statuses)
     }
 
-    pub fn diff(&self, change: &Change) -> Result<String> {
+    pub fn diff(&self, change: &Change) -> Result<Vec<DiffLine>> {
         self.holder(change).diff(change)
     }
 
@@ -193,11 +211,26 @@ impl Repo {
         Ok(Status { dir: self.dir.clone(), branch, changes })
     }
 
-    fn diff(&self, change: &Change) -> Result<String> {
+    fn diff(&self, change: &Change) -> Result<Vec<DiffLine>> {
         if change.is_untracked() {
-            return self.git_any_exit(&["diff", "--no-index", "--", "/dev/null", &change.path]);
+            let text = self.git_any_exit(&["diff", "--no-index", "--", "/dev/null", &change.path])?;
+            return Ok(DiffLine::unmarked(&text));
         }
-        let mut args = vec!["diff", "-M", self.diff_base(), "--"];
+        let whole = self.diff_with(&[self.diff_base()], change)?;
+        if !change.is_partly_staged() {
+            return Ok(DiffLine::unmarked(&whole));
+        }
+        let index_to_work_tree = self.diff_with(&[], change)?;
+        let head_to_index = self.diff_with(&["--cached"], change)?;
+        let mut lines = staged_but_gone(&whole, &index_to_work_tree, &head_to_index);
+        lines.extend(mark_unstaged(&whole, &index_to_work_tree, &head_to_index));
+        Ok(lines)
+    }
+
+    fn diff_with(&self, sides: &[&str], change: &Change) -> Result<String> {
+        let mut args = vec!["diff", "-M"];
+        args.extend(sides);
+        args.push("--");
         args.extend(change.renamed_from.as_deref());
         args.push(&change.path);
         self.git(&args)
@@ -301,6 +334,86 @@ impl Repo {
         command.arg("--no-optional-locks").arg("-C").arg(&self.root).args(args);
         command
     }
+}
+
+// All three diffs share line numbers: the whole diff and the unstaged one end at the work tree,
+// and the whole diff and the staged one start at HEAD.
+fn mark_unstaged(whole: &str, index_to_work_tree: &str, head_to_index: &str) -> Vec<DiffLine> {
+    let unstaged = changed_places(index_to_work_tree);
+    let staged = changed_places(head_to_index);
+    numbered(whole)
+        .map(|(line, place)| DiffLine {
+            text: line.to_string(),
+            is_marked_unstaged: place.is_some_and(|place| match place {
+                Place::Added(_) => unstaged.contains(&place),
+                Place::Removed(_) => !staged.contains(&place),
+            }),
+        })
+        .collect()
+}
+
+// A commit would include these changes, but the whole diff cannot show them.
+fn staged_but_gone(whole: &str, index_to_work_tree: &str, head_to_index: &str) -> Vec<DiffLine> {
+    let unstaged = changed_places(index_to_work_tree);
+    let shown = changed_places(whole);
+    let gone: Vec<&str> = numbered(head_to_index)
+        .filter(|(_, place)| match place {
+            Some(Place::Added(n)) => unstaged.contains(&Place::Removed(*n)),
+            Some(Place::Removed(n)) => !shown.contains(&Place::Removed(*n)),
+            None => false,
+        })
+        .map(|(line, _)| line)
+        .collect();
+    if gone.is_empty() {
+        return Vec::new();
+    }
+    DiffLine::unmarked(&format!("Staged, but no longer in the work tree:\n{}\n\n", gone.join("\n")))
+}
+
+fn changed_places(diff: &str) -> HashSet<Place> {
+    numbered(diff).filter_map(|(_, place)| place).collect()
+}
+
+// A changed line's number: in the new file when added, in the old file when removed.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Place {
+    Added(u32),
+    Removed(u32),
+}
+
+fn numbered(diff: &str) -> impl Iterator<Item = (&str, Option<Place>)> {
+    // The next old and new line numbers; none before the first hunk, where "---" and "+++" are headers.
+    let mut next: Option<(u32, u32)> = None;
+    diff.lines().map(move |line| {
+        if let Some(ranges) = line.strip_prefix("@@ -") {
+            next = parse_hunk_start(ranges);
+            return (line, None);
+        }
+        let Some((old, new)) = next.as_mut() else {
+            return (line, None);
+        };
+        let place = match line.chars().next() {
+            Some('+') => Some(Place::Added(*new)),
+            Some('-') => Some(Place::Removed(*old)),
+            // "\ No newline at end of file" is not a line of either file.
+            Some('\\') => return (line, None),
+            Some('d') => {
+                next = None;
+                return (line, None);
+            }
+            _ => None,
+        };
+        *old += u32::from(!matches!(place, Some(Place::Added(_))));
+        *new += u32::from(!matches!(place, Some(Place::Removed(_))));
+        (line, place)
+    })
+}
+
+// Takes the rest of a hunk header after "@@ -", such as "1,5 +1,7 @@".
+fn parse_hunk_start(ranges: &str) -> Option<(u32, u32)> {
+    let (old, new) = ranges.split_once(" +")?;
+    let start = |range: &str| range.split([',', ' ']).next()?.parse().ok();
+    Some((start(old)?, start(new)?))
 }
 
 // Header forms: "main...origin/main [ahead 1, behind 2]", "HEAD (no branch)", "No commits yet on main".

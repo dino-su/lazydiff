@@ -5,7 +5,7 @@ lazydiff is a small personal tool. It shows the changes since the last commit in
 ## What it helps with
 
 - **Missing a change.** Every file that differs from the last commit (HEAD) is listed, new untracked files too, and the list updates within a second.
-- **Reading two diffs.** Each file shows one diff against HEAD, staged and unstaged parts together.
+- **Reading two diffs.** Each file shows one diff against HEAD, staged and unstaged parts together. In a partly staged file, `▎` marks the lines that are not staged yet, and staged changes that the work tree no longer has come first.
 - **Accepting work file by file.** Space stages the file you have reviewed, so what is left is what you still need to check.
 - **Losing track of the branch.** A panel shows the branch, how many commits it is ahead of or behind its upstream (the remote branch it tracks), and the last commit.
 

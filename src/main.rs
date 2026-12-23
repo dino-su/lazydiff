@@ -2,7 +2,7 @@ mod git;
 mod worker;
 
 use anyhow::Result;
-use git::{Branch, Change, Repos, Status};
+use git::{Branch, Change, DiffLine, Repos, Status};
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
     MouseButton, MouseEvent, MouseEventKind,
@@ -19,6 +19,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use worker::{GitWorker, Update};
 
+const UNSTAGED_MARK: &str = "▎ ";
 const INPUT_POLL: Duration = Duration::from_millis(50);
 const LINES_PER_WHEEL_NOTCH: i32 = 3;
 const TAB_AS_SPACES: &str = "    ";
@@ -66,7 +67,7 @@ struct App {
     rows: Vec<Row>,
     // Selects and scrolls rows, so a selected index always names a file row.
     list: ListState,
-    diff: String,
+    diff: Vec<DiffLine>,
     diff_of: Option<Change>,
     diff_scroll: u16,
     diff_height: u16,
@@ -86,7 +87,7 @@ impl App {
             branches: Vec::new(),
             rows: Vec::new(),
             list: ListState::default(),
-            diff: String::new(),
+            diff: Vec::new(),
             diff_of: None,
             diff_scroll: 0,
             diff_height: 0,
@@ -120,7 +121,7 @@ impl App {
         match update {
             Update::Status(Ok(status)) => self.apply_status(status),
             Update::Status(Err(err)) => self.message = format!("{err:#}"),
-            Update::Diff { change, text } => self.apply_diff(change, text),
+            Update::Diff { change, lines } => self.apply_diff(change, lines),
             Update::Message(message) => self.message = message,
         }
     }
@@ -281,19 +282,19 @@ impl App {
         if !same_file {
             self.diff_of = None;
             self.diff_scroll = 0;
-            self.diff = if selected.is_some() { String::new() } else { "No changes against HEAD.".to_string() };
+            self.diff = if selected.is_some() { Vec::new() } else { DiffLine::unmarked("No changes against HEAD.") };
         }
         if let Some(change) = selected {
             self.git.diff(&change);
         }
     }
 
-    fn apply_diff(&mut self, change: Change, text: String) {
+    fn apply_diff(&mut self, change: Change, lines: Vec<DiffLine>) {
         if !self.selected().is_some_and(|c| c.is_same_file(&change)) {
             return;
         }
         let same_file = self.diff_of.as_ref().is_some_and(|d| d.is_same_file(&change));
-        self.diff = text;
+        self.diff = lines;
         self.diff_of = Some(change);
         if same_file {
             self.scroll_diff(0);
@@ -303,7 +304,7 @@ impl App {
     }
 
     fn scroll_diff(&mut self, delta: i32) {
-        let max = self.diff.lines().count().saturating_sub(1) as i32;
+        let max = self.diff.len().saturating_sub(1) as i32;
         self.diff_scroll = (self.diff_scroll as i32 + delta).clamp(0, max.max(0)) as u16;
     }
 
@@ -436,9 +437,24 @@ impl App {
 
     fn draw_diff(&mut self, frame: &mut Frame, area: Rect) {
         let title = self.selected().map(|c| format!(" {} ", c.path_from_root())).unwrap_or_default();
-        let block = Block::bordered().title(title);
+        let mut block = Block::bordered().title(title);
         self.diff_height = block.inner(area).height;
-        let lines: Vec<Line> = self.diff.lines().map(diff_line).collect();
+        let has_marks = self.diff.iter().any(|line| line.is_marked_unstaged);
+        if has_marks {
+            block = block.title(Line::from(format!(" {UNSTAGED_MARK}not staged ")).yellow().right_aligned());
+        }
+        let lines: Vec<Line> = self
+            .diff
+            .iter()
+            .map(|line| {
+                let text = diff_line(&line.text);
+                match (has_marks, line.is_marked_unstaged) {
+                    (false, _) => Line::from(text),
+                    (true, true) => Line::from(vec![UNSTAGED_MARK.yellow().bold(), text]),
+                    (true, false) => Line::from(vec![Span::raw(" ".repeat(UNSTAGED_MARK.chars().count())), text]),
+                }
+            })
+            .collect();
         frame.render_widget(Paragraph::new(lines).block(block).scroll((self.diff_scroll, 0)), area);
     }
 }
@@ -488,7 +504,7 @@ fn status_spans(status: &str) -> [Span<'static>; 2] {
     [column(staged, Style::new().green()), column(unstaged, Style::new().red())]
 }
 
-fn diff_line(line: &str) -> Line<'_> {
+fn diff_line(line: &str) -> Span<'static> {
     let is_header = ["+++", "---", "diff ", "index "].iter().any(|p| line.starts_with(p));
     // Headers recede so the hunks carry the eye.
     let style = if is_header {
@@ -502,5 +518,5 @@ fn diff_line(line: &str) -> Line<'_> {
     } else {
         Style::new()
     };
-    Line::styled(line.replace('\t', TAB_AS_SPACES), style)
+    Span::styled(line.replace('\t', TAB_AS_SPACES), style)
 }

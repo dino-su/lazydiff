@@ -64,6 +64,13 @@ The right pane: the selected file's diff against HEAD, staged and unstaged toget
 - Code: `diff`, `draw_diff`
 - Avoid: preview, viewer
 
+### unstaged mark
+
+The `▎` before a line of a partly staged file's diff that is not staged yet.
+
+- Code: `DiffLine::is_marked_unstaged`, `UNSTAGED_MARK`
+- Avoid: bullet, dirty marker
+
 ### hunk
 
 One `@@` block of a diff.

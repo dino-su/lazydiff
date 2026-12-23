@@ -24,6 +24,49 @@ Feature: The diff pane
         | m.txt | staged with "m2", then appended "m3"     | +m3                 |
         | r.txt | renamed from "old.txt" and staged        | rename from old.txt |
 
+    Scenario Outline: A partly staged file marks the lines that are not staged
+      Given "a.txt" was staged after I removed "two" and added "staged"
+      And then I removed "four" and added "later", without staging
+      When I select "a.txt"
+      Then the line "<line>" MUST be shown <mark>
+      And the diff pane's title MUST explain the mark with "▎ not staged"
+
+      Examples:
+        | line    | mark             |
+        | -two    | without a mark   |
+        | +staged | without a mark   |
+        | -four   | with a "▎" mark  |
+        | +later  | with a "▎" mark  |
+
+    Scenario Outline: Staged changes that the work tree no longer has are listed first
+      Given the last commit has "a.txt" with the lines "one", "two" and "three"
+      And I <staged change> and stage it
+      And then I <later change>, without staging
+      When I select the file
+      Then the diff pane MUST start with "Staged, but no longer in the work tree:" and the line "<line>"
+
+      Examples:
+        | staged change               | later change              | line   |
+        | add the line "S" to "a.txt" | remove "S"                | +S     |
+        | remove "two" from "a.txt"   | add "two" back            | -two   |
+        | change "two" to "draft"     | change "draft" to "final" | +draft |
+        | create "n.txt" with "new"   | delete "n.txt"            | +new   |
+
+    Scenario: Nothing is listed first when the work tree still has every staged change
+      Given "a.txt" was staged with the new line "S", and then I added "later" without staging
+      When I select "a.txt"
+      Then the diff pane MUST NOT show "Staged, but no longer in the work tree:"
+
+    Scenario Outline: A file that is not partly staged has no marks
+      Given the file "a.txt" is modified and <state>
+      When I select "a.txt"
+      Then the diff pane MUST NOT show "▎"
+
+      Examples:
+        | state        |
+        | not staged   |
+        | fully staged |
+
     Scenario Outline: Diff lines are colored by their kind
       When I select a file whose diff has a "<line kind>" line
       Then that line MUST be shown in <color>
