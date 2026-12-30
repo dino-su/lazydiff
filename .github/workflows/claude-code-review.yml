@@ -1,0 +1,52 @@
+name: Claude Code Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+
+jobs:
+  claude-review:
+    # A draft gets no review. Neither does a fork, because GitHub gives it no secrets.
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # The repository is public, so the job publishes no execution log or report.
+      - name: Run Claude Code Review
+        env:
+          # Claude Code Action does not wait for a background task.
+          # See https://github.com/anthropics/claude-code-action/issues/1462
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: 1
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          prompt: |
+            /pr-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }}
+          claude_args: '--permission-mode auto --model opus'
+
+      # A review that stops early still ends green, so check for the verdict.
+      - name: Check that the review posted a verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          verdicts=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" --paginate \
+            --jq ".[] | select(.user.login == \"claude[bot]\" and .commit_id == \"$HEAD_SHA\" and (.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\")) | .id")
+          if [ -z "$verdicts" ]; then
+            echo "::error::The review posted no verdict for $HEAD_SHA. Read the log of the review step."
+            exit 1
+          fi
