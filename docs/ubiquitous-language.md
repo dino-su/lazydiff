@@ -18,6 +18,15 @@ A git repository inside the outer repository whose folder git reports as ignored
 - Code: `Repos`, `nested_dirs`
 - Avoid: submodule, sub-repo, child repo
 
+## Sidebar
+
+### sidebar
+
+The left column, which holds the file list and the branch panel. `s` hides and shows it.
+
+- Code: `sidebar_hidden`, `draw_sidebar`
+- Avoid: left pane, drawer
+
 ## File list
 
 ### section header
@@ -27,12 +36,19 @@ The row with a nested repository's folder, such as `wiki/`, above that repositor
 - Code: `Row::Header`
 - Avoid: group, divider
 
+### folder row
+
+The row with a folder's name, such as `▼ src`, above the changed files inside it. Folders that hold only one folder share a row, such as `▼ ui/panes`. It cannot be selected or closed.
+
+- Code: `Row::Folder`
+- Avoid: directory, node
+
 ### file list
 
-The left pane, titled "Changes (N)", with one row per changed file.
+The left pane, titled "Changes (N)", with one row per changed file, grouped under folder rows.
 
 - Code: `changes`, `list`, `draw_files`
-- Avoid: changes pane, tree
+- Avoid: changes pane
 
 ### changed file
 

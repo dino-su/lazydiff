@@ -44,4 +44,5 @@ lazydiff
 | `e`                      | Edit the selected file in nvim                 |
 | `o`                      | Open the repository in Zed                     |
 | `y`                      | Copy the file name or path                     |
+| `s`                      | Hide or show the sidebar                       |
 | `q` / `Esc` / `Ctrl-c`   | Quit                                           |

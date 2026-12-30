@@ -94,7 +94,8 @@ diff_title() { printf '┌ %s ─' "$1"; }
 selected() { shows "$(diff_title "$1")" "${2:-3}"; }
 stays_selected() { sleep 0.4 && selected "$1" 0; }
 
-file_rows() { screen | awk -F'│' 'NR==1{next} /^└/{exit} {sub(/ +$/,"",$2); if($2!="") print $2}'; }
+# The first column holds only the selected file's mark.
+file_rows() { screen | awk -F'│' 'NR==1{next} /^└/{exit} {sub(/^(▌| )/,"",$2); sub(/ +$/,"",$2); if($2!="") print $2}'; }
 branch_rows() { screen | awk -F'│' '/┌ Branch/{on=1;next} on&&/^└/{exit} on{sub(/ +$/,"",$2); print $2}'; }
 diff_top_line() { screen | awk -F'│' 'NR==2{print $(NF-1)}' | sed 's/ *$//'; }
 
@@ -104,7 +105,13 @@ not_listed() { within 3 unlisted "$1"; }
 rows_are() { [ "$(file_rows)" = "$(printf '%s\n' "$@")" ]; }
 
 visible_paths_from_root() {
-  file_rows | awk '/\/$/ && !/ /{header=$0; next} {print header substr($0, index($0, " ") + 1)}'
+  file_rows | awk '
+    /\/$/ && !/ / { header = $0; next }
+    { match($0, /^ */); depth = RLENGTH / 2; row = substr($0, RLENGTH + 1)
+      folder = depth ? folders[depth - 1] : ""
+      name = substr(row, index(row, " ") + 1) }
+    row ~ /^▼ / { folders[depth] = folder name "/"; next }
+    { sub(/.* → /, "", name); print header folder name }'
 }
 row_of() { visible_paths_from_root | grep -nxF -- "$1" | cut -d: -f1; }
 row_of_is_known() { [ -n "$(row_of "$1")" ]; }
@@ -191,7 +198,7 @@ sc_status_codes() {
   echo m2 >>m.txt && git add m.txt && echo m3 >>m.txt
   git mv old.txt r.txt
   start
-  for row in "·M a.txt" "A· b2.txt" "·D c.txt" "?? d.txt" "MM m.txt" "R· r.txt"; do
+  for row in "·M a.txt" "A· b2.txt" "·D c.txt" "?? d.txt" "MM m.txt" "R· old.txt → r.txt"; do
     check "shows \"$row\"" shows "$row"
   done
 }
@@ -307,6 +314,83 @@ sc_enter_no_stage() {
   shows "·M a.txt"
   keys Enter
   check 'still "·M a.txt"' still_lacks "M· a.txt"
+}
+
+sc_folders() {
+  committed
+  mkdir -p src/ui/panes tests
+  for f in README.md src/git.rs src/main.rs src/ui/panes/diff.rs tests/a.sh; do echo 1 >"$f"; done
+  git add . && git commit -qm files
+  for f in README.md src/git.rs src/main.rs src/ui/panes/diff.rs tests/a.sh; do echo 2 >>"$f"; done
+  start
+  check "rows in order" within 3 rows_are "·M README.md" "▼ src" "  ·M git.rs" "  ·M main.rs" "  ▼ ui/panes" "    ·M diff.rs" "▼ tests" "  ·M a.sh"
+}
+
+sc_folder_renames() {
+  committed
+  mkdir -p src docs
+  echo first >src/one.txt && echo second >src/three.txt
+  git add . && git commit -qm files
+  git mv src/one.txt src/two.txt && git mv old.txt docs/new.txt && git mv src/three.txt docs/two.txt
+  start
+  check "rows in order" within 3 rows_are "▼ docs" "  R· old.txt → new.txt" "  R· src/three.txt → two.txt" "▼ src" "  R· one.txt → two.txt"
+}
+
+with_src_main() {
+  committed
+  mkdir src && echo 1 >src/main.rs && git add . && git commit -qm main
+  echo x >>a.txt && echo 2 >>src/main.rs
+}
+
+sc_folder_skip() {
+  with_src_main
+  start
+  select_file a.txt
+  keys j
+  check "src/main.rs selected" selected src/main.rs
+}
+
+sc_folder_click() {
+  with_src_main
+  start
+  select_file a.txt
+  click 5 3
+  check "a.txt stays selected" stays_selected a.txt
+}
+
+top_row_is() { [ "$(file_rows | head -1)" = "$1" ]; }
+sc_folder_scroll_back() {
+  committed
+  mkdir src
+  for i in $(seq -w 1 60); do echo "$i" >"src/f$i.txt"; done
+  start
+  keys -N 70 j
+  selected src/f60.txt
+  check "the list has scrolled" within 3 bash -c "! tmux -L '$SOCKET' capture-pane -p -t app | grep -qF '▼ src'"
+  keys -N 70 k
+  selected src/f01.txt
+  check "top row is the folder" within 3 top_row_is "▼ src"
+}
+
+sc_name_colors() {
+  committed
+  echo x >>a.txt && echo x >>b.txt && git add b.txt
+  echo m2 >>m.txt && git add m.txt && echo m3 >>m.txt
+  echo z >z.txt
+  start
+  select_file z.txt
+  check "a.txt has the default color" default_colored " a.txt"
+  check "b.txt is green" colored 2 "b.txt"
+  check "m.txt is yellow" colored 3 "m.txt"
+}
+
+sc_selected_colors() {
+  committed
+  echo m2 >>m.txt && git add m.txt && echo m3 >>m.txt
+  start
+  select_file m.txt
+  check "row starts with the mark" shows "│▌MM m.txt"
+  check "staged M is green, unstaged M is red" colored 2 $'M\e[38;5;1mM'
 }
 
 # ---------- discard ----------
@@ -583,6 +667,8 @@ colored() {
   T capture-pane -p -e -t app | LC_ALL=C grep -qF $'\e[38;5;'"${color}m$text"
 }
 
+default_colored() { T capture-pane -p -e -t app | LC_ALL=C grep -qF $'\e[39m'"$1"; }
+
 NEW_FILE_DIFF_HEADER_LINES=6
 diff_offset() {
   [[ "$(diff_top_line)" =~ ^\+line([0-9]+)$ ]] || { echo -1; return; }
@@ -797,6 +883,34 @@ sc_slow_git() {
   keys j
   check "b.txt selected within 100 ms" selected b.txt 0.1
   check "b.txt diff once git answers" shows "diff --git a/b.txt b/b.txt" 3
+}
+
+top_line_starts_with() { [[ "$(screen | head -1)" == "$1"* ]]; }
+sc_sidebar() {
+  committed
+  echo x >>a.txt && echo x >>b.txt
+  start
+  select_file a.txt
+  keys s
+  check "diff pane starts at the left edge" within 3 top_line_starts_with "┌ a.txt ─"
+  check "no file list" still_lacks "Changes ("
+  check "no branch panel" still_lacks "┌ Branch"
+  keys s
+  check "file list is back" shows "Changes (2)"
+  check "branch panel is back" shows "┌ Branch"
+  check "a.txt stays selected" stays_selected a.txt
+}
+
+sc_sidebar_hidden_keys() {
+  committed
+  echo x >>a.txt && echo x >>b.txt
+  start
+  select_file a.txt
+  keys s j
+  check "diff of b.txt shown" shows "diff --git a/b.txt b/b.txt"
+  keys Space
+  check "status line says staged b.txt" shows "staged b.txt"
+  check "git agrees" git_status_is "M  b.txt" b.txt
 }
 
 sc_nvim_edit() {
@@ -1016,6 +1130,13 @@ run "file list: Space stages and unstages" sc_space_toggles
 run "file list: unstaging a staged rename unstages both sides" sc_space_rename
 run "file list: unstaging works before the first commit" sc_space_no_commits
 run "file list: Enter does not stage" sc_enter_no_stage
+run "file list: each folder has one row above its files" sc_folders
+run "file list: a renamed file shows its old name" sc_folder_renames
+run "file list: the selection skips folders" sc_folder_skip
+run "file list: clicking a folder keeps the selection" sc_folder_click
+run "file list: going back to the first file shows its folder" sc_folder_scroll_back
+run "file list: the name's color shows how much is staged" sc_name_colors
+run "file list: the selected file keeps its status colors" sc_selected_colors
 run "discard: d asks before it discards" sc_discard_asks
 run "discard: y makes the file match HEAD again" sc_discard_kinds
 run "discard: a staged rename restores the old file" sc_discard_rename
@@ -1053,6 +1174,8 @@ run "view: the nearest file is selected when the selected file stops changing" s
 run "view: a change appears while another program keeps writing" sc_steady_writer
 run "view: writes to ignored files do not refresh" sc_ignored_writes
 run "view: keys respond while git is slow" sc_slow_git
+run "view: s hides and shows the sidebar" sc_sidebar
+run "view: file keys work while the sidebar is hidden" sc_sidebar_hidden_keys
 run "view: e edits the selected file in nvim" sc_nvim_edit
 run "view: changes made while nvim is open appear on return" sc_nvim_return
 run "view: o opens the repository in Zed" sc_zed

@@ -6,6 +6,8 @@ Feature: Review changes against HEAD
   so that I can follow the agent's edits, stage them, and jump into my editor.
 
   Each panel has its own feature file: file-list.md, diff-pane.md and branch-panel.md.
+  So does each action on a file: stage.md, discard.md and copy.md.
+  nested-repositories.md covers how the file list shows and acts on nested repositories.
   This file holds the rules that span the whole view.
 
   Background:
@@ -68,6 +70,25 @@ Feature: Review changes against HEAD
       When I press "j"
       Then "b.txt" MUST be selected within 100 ms
       And the diff pane MUST show the diff of "b.txt" once git answers
+
+  Rule: "s" hides the sidebar, so a narrow terminal has room for the diff
+
+    Scenario: "s" gives the sidebar's width to the diff pane, and gives it back
+      Given "a.txt" is selected
+      When I press "s"
+      Then the file list and the branch panel MUST NOT be shown
+      And the diff pane MUST fill the width of the terminal
+      When I press "s" again
+      Then the file list and the branch panel MUST be shown
+      And "a.txt" MUST stay selected
+
+    Scenario: File keys work while the sidebar is hidden
+      Given "a.txt" and "b.txt" are modified and not staged, and "a.txt" is selected
+      And the sidebar is hidden
+      When I press "j"
+      Then the diff pane MUST show the diff of "b.txt"
+      When I press "Space"
+      Then the status line MUST say "staged b.txt"
 
   Rule: I can jump to my editors without losing the view
 

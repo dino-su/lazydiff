@@ -11,7 +11,7 @@ use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Clear, HighlightSpacing, List, ListItem, ListState, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,9 @@ use std::time::Duration;
 use worker::{GitWorker, Update};
 
 const UNSTAGED_MARK: &str = "▎ ";
+const SELECTED_MARK: &str = "▌";
+const SELECTED_BACKGROUND: Color = Color::Indexed(237);
+const INDENT: &str = "  ";
 const INPUT_POLL: Duration = Duration::from_millis(50);
 const LINES_PER_WHEEL_NOTCH: i32 = 3;
 const TAB_AS_SPACES: &str = "    ";
@@ -55,7 +58,39 @@ fn leave_tui() {
 
 enum Row {
     Header(String),
-    File(Change),
+    Folder { name: String, depth: usize },
+    File { change: Change, depth: usize },
+}
+
+// Groups one repository's changes by folder. Expects them sorted by path, so a folder's files are adjacent.
+fn tree_rows(changes: &[Change]) -> Vec<Row> {
+    let mut rows = Vec::new();
+    push_tree_rows(changes, 0, 0, &mut rows);
+    rows
+}
+
+fn push_tree_rows(mut changes: &[Change], parent_len: usize, depth: usize, rows: &mut Vec<Row>) {
+    while let Some(first) = changes.first() {
+        let Some(slash) = first.path[parent_len..].find('/') else {
+            rows.push(Row::File { change: first.clone(), depth });
+            changes = &changes[1..];
+            continue;
+        };
+        let folder = &first.path[..parent_len + slash + 1];
+        let count = changes.iter().take_while(|c| c.path.starts_with(folder)).count();
+        let (inside, rest) = changes.split_at(count);
+        // Folders that hold nothing but one folder share its row, so deep paths stay short.
+        let shared = shared_folder(&first.path, &inside[count - 1].path);
+        rows.push(Row::Folder { name: shared[parent_len..].trim_end_matches('/').to_string(), depth });
+        push_tree_rows(inside, shared.len(), depth + 1, rows);
+        changes = rest;
+    }
+}
+
+fn shared_folder<'a>(a: &'a str, b: &str) -> &'a str {
+    let folders = a.split_inclusive('/').zip(b.split_inclusive('/'));
+    let len = folders.take_while(|(x, y)| x == y && x.ends_with('/')).map(|(x, _)| x.len()).sum();
+    &a[..len]
 }
 
 struct App {
@@ -72,6 +107,7 @@ struct App {
     diff_scroll: u16,
     diff_height: u16,
     file_rows: Rect,
+    sidebar_hidden: bool,
     copy_menu: Option<ListState>,
     discard_prompt: Option<Change>,
     message: String,
@@ -92,6 +128,7 @@ impl App {
             diff_scroll: 0,
             diff_height: 0,
             file_rows: Rect::default(),
+            sidebar_hidden: false,
             copy_menu: None,
             discard_prompt: None,
             message: String::new(),
@@ -151,6 +188,7 @@ impl App {
             KeyCode::Char(' ') => self.toggle_stage(),
             KeyCode::Char('e') => self.edit_in_nvim(terminal)?,
             KeyCode::Char('o') => self.open_in_zed(),
+            KeyCode::Char('s') => self.sidebar_hidden = !self.sidebar_hidden,
             KeyCode::Char('y') if self.selected().is_some() => {
                 self.copy_menu = Some(ListState::default().with_selected(Some(0)))
             }
@@ -211,13 +249,13 @@ impl App {
 
     fn selected(&self) -> Option<&Change> {
         match self.rows.get(self.list.selected()?) {
-            Some(Row::File(change)) => Some(change),
+            Some(Row::File { change, .. }) => Some(change),
             _ => None,
         }
     }
 
     fn rows_holding_files(&self) -> Vec<usize> {
-        (0..self.rows.len()).filter(|&i| matches!(self.rows[i], Row::File(_))).collect()
+        (0..self.rows.len()).filter(|&i| matches!(self.rows[i], Row::File { .. })).collect()
     }
 
     fn files_before_selected(&self, files: &[usize]) -> Option<usize> {
@@ -235,12 +273,12 @@ impl App {
             if !status.dir.is_empty() && !status.changes.is_empty() {
                 self.rows.push(Row::Header(status.dir.clone()));
             }
-            self.rows.extend(status.changes.into_iter().map(Row::File));
+            self.rows.extend(tree_rows(&status.changes));
             self.branches.push((status.dir, status.branch));
         }
         let files = self.rows_holding_files();
         let same_file = previous.and_then(|p| {
-            files.iter().copied().find(|&r| matches!(&self.rows[r], Row::File(c) if c.is_same_file(&p)))
+            files.iter().copied().find(|&r| matches!(&self.rows[r], Row::File { change, .. } if change.is_same_file(&p)))
         });
         let nearest = || files.get(files_before.min(files.len().saturating_sub(1))).copied();
         self.list.select(same_file.or_else(nearest));
@@ -270,7 +308,7 @@ impl App {
             return;
         }
         let index = self.list.offset() + (row - area.y) as usize;
-        if matches!(self.rows.get(index), Some(Row::File(_))) {
+        if matches!(self.rows.get(index), Some(Row::File { .. })) {
             self.select(index);
         }
     }
@@ -349,16 +387,12 @@ impl App {
 
     fn draw(&mut self, frame: &mut Frame) {
         let [main, status] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
-        let [left, diff] =
-            Layout::horizontal([Constraint::Percentage(30), Constraint::Fill(1)]).areas(main);
-        let branch_lines = 2 * self.branches.len().max(1) as u16;
-        let [files, branch] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(branch_lines + 2)]).areas(left);
-        self.draw_files(frame, files);
-        self.draw_branch(frame, branch);
+        let sidebar_width = if self.sidebar_hidden { Constraint::Length(0) } else { Constraint::Percentage(30) };
+        let [sidebar, diff] = Layout::horizontal([sidebar_width, Constraint::Fill(1)]).areas(main);
+        self.draw_sidebar(frame, sidebar);
         self.draw_diff(frame, diff);
 
-        let help = "j/k select  space stage/unstage  d discard  y copy  J/K Ctrl-d/u scroll  e nvim  o zed  q quit";
+        let help = "j/k select  space stage/unstage  d discard  y copy  J/K Ctrl-d/u scroll  e nvim  o zed  s sidebar  q quit";
         let text = if self.message.is_empty() { help.to_string() } else { format!("{}  |  {help}", self.message) };
         frame.render_widget(Paragraph::new(text).dark_gray(), status);
         self.draw_copy_menu(frame);
@@ -408,15 +442,27 @@ impl App {
         frame.render_stateful_widget(list, area, menu);
     }
 
+    fn draw_sidebar(&mut self, frame: &mut Frame, area: Rect) {
+        let branch_lines = 2 * self.branches.len().max(1) as u16;
+        let [files, branch] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(branch_lines + 2)]).areas(area);
+        self.draw_files(frame, files);
+        self.draw_branch(frame, branch);
+    }
+
     fn draw_files(&mut self, frame: &mut Frame, area: Rect) {
         let items: Vec<ListItem> = self
             .rows
             .iter()
             .map(|row| match row {
                 Row::Header(dir) => Line::from(Span::raw(dir.clone()).bold()).into(),
-                Row::File(c) => {
-                    let [staged, unstaged] = status_spans(&c.status);
-                    Line::from(vec![staged, unstaged, Span::raw(" "), Span::raw(c.path.clone())]).into()
+                Row::Folder { name, depth } => {
+                    Line::from(format!("{}▼ {name}", INDENT.repeat(*depth))).dark_gray().into()
+                }
+                Row::File { change, depth } => {
+                    let [staged, unstaged] = status_spans(&change.status);
+                    let indent = Span::raw(INDENT.repeat(*depth));
+                    Line::from(vec![indent, staged, unstaged, Span::raw(" "), file_name_span(change)]).into()
                 }
             })
             .collect();
@@ -424,10 +470,24 @@ impl App {
         let title = if self.loaded { format!(" Changes ({count}) ") } else { " Changes ".to_string() };
         let block = Block::bordered().title(title);
         self.file_rows = block.inner(area);
+        // A background instead of reversed colors, so the selected file's status stays readable.
         let list = List::new(items)
             .block(block)
-            .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+            .highlight_symbol(SELECTED_MARK.cyan())
+            .highlight_spacing(HighlightSpacing::Always)
+            .highlight_style(Style::new().bg(SELECTED_BACKGROUND));
+        self.scroll_to_folders_of_selected();
         frame.render_stateful_widget(list, area, &mut self.list);
+    }
+
+    // The list scrolls only as far as the selected file, which would hide the folders right above it.
+    fn scroll_to_folders_of_selected(&mut self) {
+        let Some(selected) = self.list.selected() else {
+            return;
+        };
+        let above = self.rows[..selected].iter().rev().take_while(|row| !matches!(row, Row::File { .. })).count();
+        let offset = self.list.offset_mut();
+        *offset = (*offset).min(selected - above);
     }
 
     fn draw_branch(&self, frame: &mut Frame, area: Rect) {
@@ -502,6 +562,29 @@ fn status_spans(status: &str) -> [Span<'static>; 2] {
     let staged = chars.next().unwrap_or(' ');
     let unstaged = chars.next().unwrap_or(' ');
     [column(staged, Style::new().green()), column(unstaged, Style::new().red())]
+}
+
+// Colors the name by how much of the file is staged, so what is left to review stands out.
+fn file_name_span(change: &Change) -> Span<'static> {
+    let split = |path: &str| {
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+        (folder.to_string(), name.to_string())
+    };
+    let (folder, name) = split(&change.path);
+    let label = match &change.renamed_from {
+        Some(old) => match split(old) {
+            (old_folder, old_name) if old_folder == folder => format!("{old_name} → {name}"),
+            _ => format!("{old} → {name}"),
+        },
+        None => name,
+    };
+    if change.is_partly_staged() {
+        label.yellow()
+    } else if !change.has_unstaged() {
+        label.green()
+    } else {
+        Span::raw(label)
+    }
 }
 
 fn diff_line(line: &str) -> Span<'static> {

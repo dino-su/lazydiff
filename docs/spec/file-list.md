@@ -2,14 +2,18 @@
 
 Feature: The file list
   As a developer working alongside a coding agent,
-  I want to see every changed file and act on the one I pick,
-  so that I can stage, discard or copy it without leaving the view.
+  I want to see every changed file and pick one,
+  so that I know where the work is and what is left to review.
 
   Background:
     Given I am in a git repository whose last commit is "init commit" on branch "main"
     And I start `lazydiff`
 
   Rule: The file list shows every file that differs from HEAD, with its git status
+
+    Property: Every file that differs from HEAD has exactly one row. A renamed file's old and new names share one row.
+    Check: none covers all inputs. The scenarios below test examples.
+    Known failure: after "git rm --cached a.txt", with "a.txt" still on disk, the list shows both "D· a.txt" and "?? a.txt".
 
     Scenario Outline: Each kind of change is listed with its status
       Given the file "<file>" is <change>
@@ -22,64 +26,65 @@ Feature: The file list
         | c.txt   | deleted and not staged                  | ·D c.txt  |
         | d.txt   | new and not tracked                     | ?? d.txt  |
         | m.txt   | staged, then modified again             | MM m.txt  |
-        | r.txt   | renamed from "old.txt" and staged       | R· r.txt  |
+        | r.txt   | renamed from "old.txt" and staged       | R· old.txt → r.txt |
 
     Scenario: A clean work tree shows an empty list
       Given nothing differs from HEAD
       Then the file list MUST be titled "Changes (0)"
       And the diff pane MUST show "No changes against HEAD."
 
-  Rule: Each nested repository's files follow the outer repository's files, under a header with its folder
+  Rule: Files are grouped under their folders, so I can see where the work is
 
-    Scenario: Each repository has its own section
-      Given ".gitignore" ignores "wiki/", which holds its own git repository
-      And "a.txt" is modified and not staged
-      And in "wiki/", "Home.md" is modified and not staged, and "new.md" is new and not tracked
-      Then the file list MUST be titled "Changes (3)"
-      And the file list MUST show these rows in this order:
-        | row        |
-        | ·M a.txt   |
-        | wiki/      |
-        | ·M Home.md |
-        | ?? new.md  |
+    Scenario: Each folder has one row above its files
+      Given "README.md", "src/git.rs", "src/main.rs", "src/ui/panes/diff.rs" and "tests/a.sh" are modified and not staged
+      Then the file list MUST show these rows in this order:
+        | row            |
+        | ·M README.md   |
+        | ▼ src          |
+        |   ·M git.rs    |
+        |   ·M main.rs   |
+        |   ▼ ui/panes   |
+        |     ·M diff.rs |
+        | ▼ tests        |
+        |   ·M a.sh      |
 
-    Scenario: A nested repository with no changes has no section
-      Given ".gitignore" ignores "wiki/", which holds its own git repository
-      And "a.txt" is modified and not staged
-      And nothing in "wiki/" differs from its HEAD
-      Then the file list MUST show only the row "·M a.txt"
-
-    Scenario: The selection skips the header
-      Given the file list shows "·M a.txt", then the header "wiki/", then "·M Home.md"
-      And "a.txt" is selected
-      When I press "j"
-      Then "wiki/Home.md" MUST be selected
-      And the diff pane MUST show the diff of "wiki/Home.md"
-
-    Scenario: Clicking a header keeps the selection
-      Given the file list shows "·M a.txt", then the header "wiki/", then "·M Home.md"
-      And "a.txt" is selected
-      When I click the header "wiki/"
-      Then "a.txt" MUST stay selected
-
-    Scenario Outline: Acting on a file of a nested repository acts inside that repository
-      Given ".gitignore" ignores "wiki/", which holds its own git repository
-      And "wiki/Home.md" is selected and shows "·M Home.md"
-      When I <action>
-      Then <result>
-      And `git status --short` in the outer repository MUST NOT change
+    Scenario Outline: A renamed file shows its old name, with the folder only when the folder changed
+      Given "<old>" is renamed to "<new>" and staged
+      Then the file list MUST show "<row>" under "▼ <folder>"
 
       Examples:
-        | action                  | result                                                         |
-        | press "Space"           | `git -C wiki status --short` MUST list "M  Home.md"            |
-        | press "d" and then "y"  | `git -C wiki status --short` MUST NOT list "Home.md"           |
-        | press "e"               | nvim MUST open "wiki/Home.md"                                  |
-        | press "y" and then "2"  | the clipboard MUST hold "wiki/Home.md"                         |
+        | old         | new         | folder | row                    |
+        | src/one.txt | src/two.txt | src    | R· one.txt → two.txt   |
+        | old.txt     | docs/new.txt | docs  | R· old.txt → new.txt   |
+        | src/one.txt | docs/two.txt | docs  | R· src/one.txt → two.txt |
 
-    Scenario: The discard prompt names the file from the outer repository's root
-      Given "wiki/Home.md" is selected
-      When I press "d"
-      Then the discard prompt MUST ask "Discard all changes to wiki/Home.md? y/n"
+    Scenario: The selection skips folders
+      Given the file list shows "·M a.txt", then "▼ src", then "·M main.rs"
+      And "a.txt" is selected
+      When I press "j"
+      Then "src/main.rs" MUST be selected
+
+    Scenario: Going back to the first file of a scrolled list shows its folder
+      Given 60 files in "src/" have changed and the last one is selected
+      When I press "k" until the first file is selected
+      Then the top row of the file list MUST be "▼ src"
+
+  Rule: The file name's color shows how much of the file is staged
+
+    Scenario Outline: File name colors
+      Given the file list shows "<row>"
+      Then the name "<name>" MUST be shown in <color>
+
+      Examples:
+        | row      | name  | color                     |
+        | ·M a.txt | a.txt | the default text color    |
+        | M· b.txt | b.txt | green                     |
+        | MM m.txt | m.txt | yellow                    |
+
+    Scenario: The selected file keeps its status colors
+      Given "m.txt" is selected and shows "MM m.txt"
+      Then its row MUST start with "▌"
+      And the first "M" MUST be shown in green and the second in red
 
   Rule: I move between files with the keyboard or the mouse
 
@@ -118,154 +123,4 @@ Feature: The file list
         | the branch panel                |
         | the border of the file list     |
         | the empty space below the files |
-
-  Rule: Space toggles whether the selected file is staged
-
-    Scenario Outline: Space stages a file with unstaged changes, and unstages a fully staged file
-      Given the selected file shows "<before>"
-      When I press "Space"
-      Then the file list MUST show "<after>"
-      And `git status --short` MUST agree with the file list
-      And the same file MUST stay selected
-
-      Examples:
-        | before    | after     |
-        | ·M a.txt  | M· a.txt  |
-        | M· a.txt  | ·M a.txt  |
-        | ·D c.txt  | D· c.txt  |
-        | D· c.txt  | ·D c.txt  |
-        | ?? d.txt  | A· d.txt  |
-        | A· d.txt  | ?? d.txt  |
-        | MM m.txt  | M· m.txt  |
-
-    Scenario: Unstaging a staged rename unstages both sides
-      Given the selected file shows "R· r.txt", renamed from "old.txt"
-      When I press "Space"
-      Then the file list MUST show "·D old.txt" and "?? r.txt"
-      And "r.txt" MUST stay selected
-
-    Scenario: Unstaging works before the first commit
-      Given a repository with no commits where "x.txt" is staged
-      When I press "Space" on "A· x.txt"
-      Then the file list MUST show "?? x.txt"
-
-    Scenario: Enter does not stage
-      Given the selected file shows "·M a.txt"
-      When I press "Enter"
-      Then the file list MUST still show "·M a.txt"
-
-  Rule: "d" discards every change to the selected file against HEAD, after I confirm with "y"
-
-    Scenario: "d" asks before it discards
-      Given "a.txt" is selected and shows "·M a.txt"
-      When I press "d"
-      Then the discard prompt MUST ask "Discard all changes to a.txt? y/n"
-      And the file list MUST still show "·M a.txt"
-
-    Scenario Outline: "y" makes the file match HEAD again
-      Given the selected file shows "<before>"
-      When I press "d" and then "y"
-      Then the file list MUST NOT show "<path>"
-      And `git status --short` MUST NOT list "<path>"
-      And the file "<path>" MUST <on disk>
-      And the status line MUST say "discarded <path>"
-
-      Examples:
-        | before     | path    | on disk                           |
-        | ·M a.txt   | a.txt   | hold its HEAD content             |
-        | M· q.txt   | q.txt   | hold its HEAD content             |
-        | MM m.txt   | m.txt   | hold its HEAD content             |
-        | ·D c.txt   | c.txt   | exist again with its HEAD content |
-        | A· new.txt | new.txt | not exist                         |
-        | AM new.txt | new.txt | not exist                         |
-        | ?? u.txt   | u.txt   | not exist                         |
-
-    Scenario: Discarding a staged rename restores the old file
-      Given the selected file shows "R· r.txt", renamed from "old.txt"
-      When I press "d" and then "y"
-      Then the file "r.txt" MUST NOT exist
-      And the file "old.txt" MUST hold its HEAD content
-      And `git status --short` MUST list neither "r.txt" nor "old.txt"
-
-    Scenario: Discarding works before the first commit
-      Given a repository with no commits where "x.txt" is staged
-      When I press "d" and then "y" on "A· x.txt"
-      Then the file "x.txt" MUST NOT exist
-      And the file list MUST be titled "Changes (0)"
-
-    Scenario Outline: Any key other than "y" keeps the changes
-      Given "a.txt" is selected and shows "·M a.txt"
-      When I press "d" and then "<key>"
-      Then the discard prompt MUST close
-      And the file list MUST still show "·M a.txt"
-      And lazydiff MUST keep running
-
-      Examples:
-        | key    |
-        | n      |
-        | Esc    |
-        | q      |
-        | Ctrl-y |
-
-    Scenario: The mouse does nothing while the discard prompt is open
-      Given "a.txt" is selected and the discard prompt is open
-      When I click "c.txt" in the file list
-      Then "a.txt" MUST stay selected
-      And the discard prompt MUST stay open
-
-    Scenario: "y" discards the file the prompt names, even if the list changed
-      Given the discard prompt asks "Discard all changes to b.txt? y/n"
-      When another program restores "b.txt" to its HEAD content and "c.txt" becomes selected
-      And I press "y"
-      Then "c.txt" MUST keep its changes
-
-    Scenario: "y" discards the file as it is when I confirm, not as it was when the prompt opened
-      Given the discard prompt asks "Discard all changes to u.txt? y/n" while the file list shows "?? u.txt"
-      When another program runs `git add u.txt`
-      And I press "y"
-      Then the file "u.txt" MUST NOT exist
-      And `git status --short` MUST NOT list "u.txt"
-
-    Scenario: "Ctrl-d" still scrolls the diff
-      Given the diff pane shows a 200-line diff from the top
-      When I press "Ctrl-d"
-      Then the diff pane MUST scroll down
-      And the discard prompt MUST NOT open
-
-  Rule: "y" copies the selected file's name or path, in the form I choose
-
-    Scenario Outline: Choosing how to copy
-      Given the repository root is "/home/me/project"
-      And "src/deep/file.rs" is selected
-      When I press "y"
-      Then the copy menu MUST list "1 file name file.rs", "2 relative path src/deep/file.rs" and "3 absolute path /home/me/project/src/deep/file.rs"
-      When I choose with <keys>
-      Then the clipboard MUST hold "<copied>"
-      And the status line MUST say "copied <copied>"
-      And "src/deep/file.rs" MUST stay selected
-
-      Examples:
-        | keys            | copied                           |
-        | "1"             | file.rs                          |
-        | "j" then Enter  | src/deep/file.rs                 |
-        | "3"             | /home/me/project/src/deep/file.rs |
-        | "k" then Enter  | file.rs                          |
-
-    Scenario Outline: Closing the copy menu without copying
-      Given the clipboard holds "SENTINEL"
-      And the copy menu is open
-      When I press "<key>"
-      Then the copy menu MUST close
-      And the clipboard MUST still hold "SENTINEL"
-      And lazydiff MUST keep running
-
-      Examples:
-        | key |
-        | Esc |
-        | q   |
-
-    Scenario: The mouse does nothing while the copy menu is open
-      Given "src/deep/file.rs" is selected and the copy menu is open
-      When I click "a.txt" in the file list
-      Then "src/deep/file.rs" MUST stay selected
-      And the copy menu MUST stay open
+        | a folder row                    |

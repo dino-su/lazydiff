@@ -27,12 +27,12 @@ impl Change {
         self.status == "??"
     }
 
-    fn is_partly_staged(&self) -> bool {
+    pub fn is_partly_staged(&self) -> bool {
         let is_conflict = self.status.contains('U') || ["AA", "DD"].contains(&self.status.as_str());
         !is_conflict && !self.is_untracked() && !self.status.contains(' ')
     }
 
-    fn has_unstaged(&self) -> bool {
+    pub fn has_unstaged(&self) -> bool {
         !self.status.ends_with(' ')
     }
 }
