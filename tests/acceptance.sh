@@ -445,6 +445,33 @@ sc_discard_rename() {
   check "git clean" git_status_is ""
 }
 
+sc_discard_rename_reused_name() {
+  committed
+  git mv old.txt r.txt && echo precious >old.txt
+  start
+  select_file r.txt
+  keys d && shows "Discard all changes to r.txt" && keys y
+  check "status says discarded" shows "discarded r.txt"
+  check "r.txt gone" [ ! -e r.txt ]
+  check "new old.txt kept" [ "$(cat old.txt)" = precious ]
+  check 'shows "·M old.txt"' shows "·M old.txt"
+}
+
+sc_discard_copy() {
+  committed
+  git config status.renames copies
+  seq 9 >a.txt && git commit -qam "a content"
+  echo edit >>a.txt && cp a.txt b2.txt && git add . && echo later >>a.txt
+  start
+  check "listed as a copy" shows "C· a.txt → b2.txt"
+  select_file b2.txt
+  keys d && shows "Discard all changes to b2.txt" && keys y
+  check "status says discarded" shows "discarded b2.txt"
+  check "b2.txt gone" [ ! -e b2.txt ]
+  check "a.txt keeps its changes" [ "$(tail -2 a.txt)" = "$(printf 'edit\nlater')" ]
+  check "a.txt keeps its staged part" git_status_is "MM a.txt" a.txt
+}
+
 sc_discard_no_commits() {
   fresh
   echo x >x.txt && git add x.txt
@@ -1140,6 +1167,8 @@ run "file list: the selected file keeps its status colors" sc_selected_colors
 run "discard: d asks before it discards" sc_discard_asks
 run "discard: y makes the file match HEAD again" sc_discard_kinds
 run "discard: a staged rename restores the old file" sc_discard_rename
+run "discard: a staged rename keeps a new file that has the old name" sc_discard_rename_reused_name
+run "discard: a copy keeps the changes to its source" sc_discard_copy
 run "discard: works before the first commit" sc_discard_no_commits
 run "discard: any key other than y keeps the changes" sc_discard_other_keys
 run "discard: the mouse does nothing while the prompt is open" sc_discard_mouse

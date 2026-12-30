@@ -15,9 +15,6 @@ Feature: Discard a file's changes
     Property: After I confirm, only the file that the prompt names changes. If it was renamed, its old file
     also comes back, but never over a file that now has the old name.
     Check: none covers all inputs. The scenarios below test examples.
-    Known failures of the second property:
-    - "old.txt" is renamed to "r.txt" and a new "old.txt" exists. Discarding "r.txt" overwrites the new "old.txt".
-    - Git is set to detect copies, and "b.txt" is a copy of "a.txt". Discarding "b.txt" also discards the changes to "a.txt".
 
     Scenario: "d" asks before it discards
       Given "a.txt" is selected and shows "·M a.txt"
@@ -49,6 +46,21 @@ Feature: Discard a file's changes
       Then the file "r.txt" MUST NOT exist
       And the file "old.txt" MUST hold its HEAD content
       And `git status --short` MUST list neither "r.txt" nor "old.txt"
+
+    Scenario: Discarding a staged rename keeps a new file that has the old name
+      Given the selected file shows "R· old.txt → r.txt"
+      And a new "old.txt" holds "precious"
+      When I press "d" and then "y"
+      Then the file "r.txt" MUST NOT exist
+      And the file "old.txt" MUST still hold "precious"
+      And the file list MUST show "·M old.txt"
+
+    Scenario: Discarding a copy keeps the changes to its source
+      Given git is set to detect copies
+      And the selected file shows "C· a.txt → b2.txt", and "a.txt" is also modified
+      When I press "d" and then "y"
+      Then the file "b2.txt" MUST NOT exist
+      And "a.txt" MUST keep its changes
 
     Scenario: Discarding works before the first commit
       Given a repository with no commits where "x.txt" is staged

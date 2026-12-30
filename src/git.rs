@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -25,6 +25,11 @@ impl Change {
 
     pub fn is_untracked(&self) -> bool {
         self.status == "??"
+    }
+
+    // Git also names the source of a copy, but a copy leaves its source in place.
+    fn is_rename(&self) -> bool {
+        self.status.contains('R')
     }
 
     pub fn is_partly_staged(&self) -> bool {
@@ -266,8 +271,21 @@ impl Repo {
             self.git(&["rm", "--force", "--quiet", "--", &change.path])?;
             return Ok(());
         }
-        let mut args = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--", &change.path];
-        args.extend(change.renamed_from.as_deref());
+        self.git(&["restore", "--source=HEAD", "--staged", "--worktree", "--", &change.path])?;
+        match &change.renamed_from {
+            Some(old) if change.is_rename() => self.bring_back(old),
+            _ => Ok(()),
+        }
+    }
+
+    // Undoes the removal half of a rename. A file that took the old name since then is not ours to overwrite.
+    fn bring_back(&self, path: &str) -> Result<()> {
+        let is_free = matches!(self.root.join(path).symlink_metadata(), Err(err) if err.kind() == ErrorKind::NotFound);
+        let mut args = vec!["restore", "--source=HEAD", "--staged"];
+        if is_free {
+            args.push("--worktree");
+        }
+        args.extend(["--", path]);
         self.git(&args)?;
         Ok(())
     }
