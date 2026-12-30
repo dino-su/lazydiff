@@ -41,6 +41,7 @@ lazydiff
 | `Ctrl-d` / `Ctrl-u`      | Scroll the diff pane half its height down / up |
 | `J` / `K`                | Scroll the diff pane one line down / up        |
 | `Space`                  | Stage the file, or unstage a fully staged file |
+| `d`                      | Discard the file's changes, after you confirm  |
 | `e`                      | Edit the selected file in nvim                 |
 | `o`                      | Open the repository in Zed                     |
 | `y`                      | Copy the file name or path                     |

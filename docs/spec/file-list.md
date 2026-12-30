@@ -12,7 +12,7 @@ Feature: The file list
   Rule: The file list shows every file that differs from HEAD, with its git status
 
     Property: Every file that differs from HEAD has exactly one row. A renamed file's old and new names share one row.
-    Check: none covers all inputs. The scenarios below test examples.
+    Check: none. The scenarios below are examples.
     Known failure: after "git rm --cached a.txt", with "a.txt" still on disk, the list shows both "D· a.txt" and "?? a.txt".
 
     Scenario Outline: Each kind of change is listed with its status
@@ -26,7 +26,7 @@ Feature: The file list
         | c.txt   | deleted and not staged                  | ·D c.txt  |
         | d.txt   | new and not tracked                     | ?? d.txt  |
         | m.txt   | staged, then modified again             | MM m.txt  |
-        | r.txt   | renamed from "old.txt" and staged       | R· old.txt → r.txt |
+        | r.txt   | renamed from "old.txt" and staged       | R· r.txt ← old.txt |
 
     Scenario: A clean work tree shows an empty list
       Given nothing differs from HEAD
@@ -48,15 +48,28 @@ Feature: The file list
         | ▼ tests        |
         |   ·M a.sh      |
 
-    Scenario Outline: A renamed file shows its old name, with the folder only when the folder changed
+    Scenario: A repository inside an untracked folder is one row with its name
+      Given the untracked folder "tools/" holds "z.txt" and the git repository "dep/"
+      Then the file list MUST show these rows in this order:
+        | row         |
+        | ▼ tools     |
+        |   ?? dep/   |
+        |   ?? z.txt  |
+
+    Scenario Outline: A renamed file shows its new name, then its old name, with the old folder only when the folder changed
       Given "<old>" is renamed to "<new>" and staged
       Then the file list MUST show "<row>" under "▼ <folder>"
 
       Examples:
         | old         | new         | folder | row                    |
-        | src/one.txt | src/two.txt | src    | R· one.txt → two.txt   |
-        | old.txt     | docs/new.txt | docs  | R· old.txt → new.txt   |
-        | src/one.txt | docs/two.txt | docs  | R· src/one.txt → two.txt |
+        | src/one.txt | src/two.txt | src    | R· two.txt ← one.txt   |
+        | old.txt     | docs/new.txt | docs  | R· new.txt ← old.txt   |
+        | src/one.txt | docs/two.txt | docs  | R· two.txt ← src/one.txt |
+
+    Scenario: A renamed file's new name stays readable in a narrow terminal
+      Given the terminal is 80 columns wide
+      And "src/components/dashboard/overview.txt" is renamed to "docs/guide.txt" and staged
+      Then the file list MUST show "R· guide.txt ←" under "▼ docs"
 
     Scenario: The selection skips folders
       Given the file list shows "·M a.txt", then "▼ src", then "·M main.rs"

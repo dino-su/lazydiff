@@ -24,6 +24,19 @@ Feature: The diff pane
         | m.txt | staged with "m2", then appended "m3"     | +m3                 |
         | r.txt | renamed from "old.txt" and staged        | rename from old.txt |
 
+    Scenario: The diff leaves out other files that the name's wildcard characters match
+      Given "pages/[id].tsx" is modified by appending "mine", and "pages/i.tsx" by appending "other"
+      When I select "pages/[id].tsx"
+      Then the diff pane MUST show the line "+mine"
+      And the diff pane MUST NOT show the line "+other"
+
+    Scenario: The diff of a copy leaves out the changes to its source
+      Given git is set to detect copies
+      And "b2.txt" is a staged copy of "a.txt", which is also modified
+      When I select "b2.txt"
+      Then the diff pane MUST show the diff of "b2.txt"
+      And the diff pane MUST NOT show the diff of "a.txt"
+
     Scenario Outline: A partly staged file marks the lines that are not staged
       Given "a.txt" was staged after I removed "two" and added "staged"
       And then I removed "four" and added "later", without staging

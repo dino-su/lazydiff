@@ -132,9 +132,9 @@ Feature: Review changes against HEAD
         | node_modules/pkg/ | ".gitignore" ignores "node_modules/"  | MUST NOT show |
 
     Scenario: A nested repository that nothing ignores is not also listed as an untracked folder
-      Given the folder "notes/" holds its own git repository and nothing ignores it
+      Given the folder "notes/" holds its own git repository with the new file "a.md", and nothing ignores it
       When I start `lazydiff`
-      Then the file list MUST NOT show "?? notes/"
+      Then the file list MUST show only the header "notes/", then "?? a.md"
 
     Scenario: A change in a nested repository appears without a key press
       Given ".gitignore" ignores "wiki/", which holds its own git repository
@@ -144,7 +144,7 @@ Feature: Review changes against HEAD
     Scenario: A nested repository created while lazydiff runs shows after a restart
       Given lazydiff is running
       When another program runs `git init notes` and creates "notes/a.md"
-      Then the file list MUST NOT show a "notes/" section
+      Then the file list MUST show "?? notes/", and MUST NOT show a "notes/" section
       When I quit and start `lazydiff` again
       Then the file list MUST show a "notes/" section
 

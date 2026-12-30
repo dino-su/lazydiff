@@ -47,7 +47,7 @@ The row with a folder's name, such as `▼ src`, above the changed files inside 
 
 The left pane, titled "Changes (N)", with one row per changed file, grouped under folder rows.
 
-- Code: `changes`, `list`, `draw_files`
+- Code: `FileList`
 - Avoid: changes pane
 
 ### changed file
@@ -68,7 +68,7 @@ The two letters before a path, as `git status --short` gives them, with `·` sta
 
 The changed file that the diff pane, Space, `y` and `e` act on.
 
-- Code: `selected`, `select`
+- Code: `selected`, `selected_file`
 - Avoid: current, focused, active
 
 ## Diff pane

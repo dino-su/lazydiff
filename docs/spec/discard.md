@@ -14,7 +14,7 @@ Feature: Discard a file's changes
     Property: No file changes before I confirm with "y".
     Property: After I confirm, only the file that the prompt names changes. If it was renamed, its old file
     also comes back, but never over a file that now has the old name.
-    Check: none covers all inputs. The scenarios below test examples.
+    Check: none. The scenarios below are examples.
 
     Scenario: "d" asks before it discards
       Given "a.txt" is selected and shows "·M a.txt"
@@ -41,23 +41,29 @@ Feature: Discard a file's changes
         | ?? u.txt   | u.txt   | not exist                         |
 
     Scenario: Discarding a staged rename restores the old file
-      Given the selected file shows "R· old.txt → r.txt"
+      Given the selected file shows "R· r.txt ← old.txt"
       When I press "d" and then "y"
       Then the file "r.txt" MUST NOT exist
       And the file "old.txt" MUST hold its HEAD content
       And `git status --short` MUST list neither "r.txt" nor "old.txt"
 
     Scenario: Discarding a staged rename keeps a new file that has the old name
-      Given the selected file shows "R· old.txt → r.txt"
+      Given the selected file shows "R· r.txt ← old.txt"
       And a new "old.txt" holds "precious"
       When I press "d" and then "y"
       Then the file "r.txt" MUST NOT exist
       And the file "old.txt" MUST still hold "precious"
       And the file list MUST show "·M old.txt"
 
+    Scenario: Discarding a file whose name has wildcard characters keeps the files that the wildcards match
+      Given "pages/[id].tsx" and "pages/i.tsx" are modified, and "pages/[id].tsx" is selected
+      When I press "d" and then "y"
+      Then the file "pages/[id].tsx" MUST hold its HEAD content
+      And "pages/i.tsx" MUST keep its changes
+
     Scenario: Discarding a copy keeps the changes to its source
       Given git is set to detect copies
-      And the selected file shows "C· a.txt → b2.txt", and "a.txt" is also modified
+      And "b2.txt" is a staged copy of "a.txt" and shows "A· b2.txt", and "a.txt" is also modified
       When I press "d" and then "y"
       Then the file "b2.txt" MUST NOT exist
       And "a.txt" MUST keep its changes

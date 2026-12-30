@@ -27,11 +27,6 @@ impl Change {
         self.status == "??"
     }
 
-    // Git also names the source of a copy, but a copy leaves its source in place.
-    fn is_rename(&self) -> bool {
-        self.status.contains('R')
-    }
-
     pub fn is_partly_staged(&self) -> bool {
         let is_conflict = self.status.contains('U') || ["AA", "DD"].contains(&self.status.as_str());
         !is_conflict && !self.is_untracked() && !self.status.contains(' ')
@@ -194,7 +189,10 @@ impl Repo {
     }
 
     fn status(&self) -> Result<Status> {
-        let out = self.git(&["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all"])?;
+        // A copy listed with its source would let an action on the copy reach the source too.
+        let only_renames = ["-c", "status.renames=true"];
+        let status = ["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all"];
+        let out = self.git(&[&only_renames[..], &status[..]].concat())?;
         let mut fields = out.split('\0').filter(|f| !f.is_empty());
         let mut branch = Branch::default();
         let mut changes = Vec::new();
@@ -208,7 +206,7 @@ impl Repo {
             }
             let status = entry[..2].to_string();
             let path = entry[3..].to_string();
-            let renamed_from = status.contains(['R', 'C']).then(|| fields.next().map(str::to_string)).flatten();
+            let renamed_from = status.contains('R').then(|| fields.next().map(str::to_string)).flatten();
             changes.push(Change { repo_dir: self.dir.clone(), status, path, renamed_from });
         }
         changes.sort_by(|a, b| a.path.cmp(&b.path));
@@ -273,8 +271,8 @@ impl Repo {
         }
         self.git(&["restore", "--source=HEAD", "--staged", "--worktree", "--", &change.path])?;
         match &change.renamed_from {
-            Some(old) if change.is_rename() => self.bring_back(old),
-            _ => Ok(()),
+            Some(old) => self.bring_back(old),
+            None => Ok(()),
         }
     }
 
@@ -327,7 +325,8 @@ impl Repo {
     }
 
     fn run(&self, args: &[&str]) -> Result<Output> {
-        self.command(args).output().context("cannot run git")
+        // A name such as "[id].tsx" must not reach the other files it matches as a pattern.
+        self.command(&[&["--literal-pathspecs"], args].concat()).output().context("cannot run git")
     }
 
     fn run_with_input(&self, args: &[&str], input: Vec<u8>) -> Result<Output> {

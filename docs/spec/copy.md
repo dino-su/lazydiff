@@ -14,7 +14,7 @@ Feature: Copy a file's name or path
     Property: For every selected file whose path is valid UTF-8, the clipboard changes only when I choose
     a form, and then it holds exactly that form of the file's name or path, with nothing added.
     Property: From an open copy menu, each choice, "Esc" and "q" closes the menu, and lazydiff keeps running.
-    Check: none covers all inputs. The scenarios below test examples.
+    Check: none. The scenarios below are examples.
 
     Scenario Outline: Choosing how to copy
       Given the repository root is "/home/me/project"
